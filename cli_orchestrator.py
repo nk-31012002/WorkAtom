@@ -1,9 +1,10 @@
+# cli_orchestrator.py
 import os
 import asyncio
 import argparse
 from repo_crawler import RepositoryCrawler
 from async_map_reduce import map_parse_file, reduce_summaries
-from parser_mvp import get_atomic_breakdown, generate_mermaid_chart
+from parser_mvp import get_atomic_breakdown, generate_mermaid_chart, extract_function_source
 
 def parse_arguments():
     parser = argparse.ArgumentParser(
@@ -26,6 +27,7 @@ async def run_pipeline():
     print("🤖 Welcome to the Atomic Orchestrator Terminal Interface")
     print("==================================================================")
     
+    # Phase 1: Initialize System Crawl
     crawler = RepositoryCrawler(target_path)
     live_codebase = crawler.scan_repository()
     
@@ -33,6 +35,7 @@ async def run_pipeline():
         print("[!] No compatible files discovered. Exiting.")
         return
 
+    # Phase 2: Asynchronous High-Speed System Mapping
     print("\n⚡ Running Asynchronous Global Repository Map-Reduce Indexing...")
     tasks = [map_parse_file(fname, code) for fname, code in live_codebase.items()]
     map_outputs = await asyncio.gather(*tasks)
@@ -49,6 +52,7 @@ async def run_pipeline():
         print(f" [{i}] {module.filename}")
         print(f"     ↳ Core Responsibility: {module.core_purpose}")
     
+    # Phase 3: Interactive Deep Dive Selection
     print("\n==================================================================")
     print("🔍 DEEP INTEGRITY COMPILATION & VISUALIZATION")
     print("==================================================================")
@@ -65,7 +69,12 @@ async def run_pipeline():
             
             print(f"\n🎨 Executing Structural Breakdown Pipeline on {chosen_file} -> {target_func}()...")
             
-            decomposition_result = get_atomic_breakdown(target_func, raw_code)
+            # Extract ONLY the target function to cut token usage dramatically
+            sliced_code = extract_function_source(raw_code, target_func)
+            print(f"✂️  AST Slicer: Reduced payload from {len(raw_code)} chars to {len(sliced_code)} chars.")
+            
+            # Runs your structural extraction model layout on the isolated function
+            decomposition_result = get_atomic_breakdown(target_func, sliced_code)
             generate_mermaid_chart(decomposition_result)
             
             print("💡 Copy the Mermaid block above and paste it into http://mermaid.live to see your colored flowchart!")

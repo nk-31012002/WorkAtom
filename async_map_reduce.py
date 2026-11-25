@@ -49,7 +49,8 @@ async def map_parse_file(filename: str, source_code: str) -> FileSummary:
             max_retries=4,
             response_model=FileSummary,
             messages=[{"role": "user", "content": prompt}],
-            temperature=0.1
+            temperature=0.1,
+            max_tokens=2048
         )
         elapsed = time.time() - start_time
         print(f"[Map Worker] ✅ Finished: {filename} in {elapsed:.2f}s")
@@ -76,7 +77,8 @@ async def reduce_summaries(summaries: List[FileSummary]) -> SystemArchitectureMa
         model="openai/gpt-oss-20b",
         response_model=SystemArchitectureMap,
         messages=[{"role": "user", "content": prompt}],
-        temperature=0.2
+        temperature=0.2,
+        max_tokens=2048
     )
     return response
 

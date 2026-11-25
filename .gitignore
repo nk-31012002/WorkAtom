@@ -1,0 +1,18 @@
+# Virtual Environment
+.venv/
+
+# Python Bytecode & Caches
+__pycache__/
+*.py[cod]
+
+# Secrets & Environment Variables
+.env
+
+# Generated Runtime Logs & Repomix Dumps
+runtime_pipeline.log
+repomix-output.xml
+WorkAtom-doc.xml
+
+# Local IDE Settings
+.vscode/
+.idea/

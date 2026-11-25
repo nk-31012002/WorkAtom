@@ -1,3 +1,4 @@
+# parser_mvp.py
 import ast
 import os
 from typing import List
@@ -5,6 +6,7 @@ from pydantic import BaseModel, Field
 import instructor
 from openai import OpenAI
 
+# 1. Define the Strict Atomic Output Schema
 class AtomicWorkUnit(BaseModel):
     step_number: int = Field(description="The sequential step order number")
     title: str = Field(description="Action-oriented title starting with a clear verb")
@@ -17,6 +19,7 @@ class CodeDecomposition(BaseModel):
     high_level_purpose: str
     atomic_steps: List[AtomicWorkUnit]
 
+# 2. Initialize the Structured LLM Client configured for GROQ
 client = instructor.from_openai(
     OpenAI(
         base_url="https://api.groq.com/openai/v1",
@@ -25,8 +28,25 @@ client = instructor.from_openai(
     mode=instructor.Mode.JSON
 )
 
+def extract_function_source(raw_code: str, function_name: str) -> str:
+    """Uses Python AST to extract ONLY the requested function (or method) source code."""
+    try:
+        tree = ast.parse(raw_code)
+    except SyntaxError:
+        # Fallback for non-Python files (.js, .ts) or syntax edge cases
+        return raw_code
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == function_name:
+            segment = ast.get_source_segment(raw_code, node)
+            if segment:
+                return segment
+
+    print(f"  ⚠️ [AST Warning] Function '{function_name}' not isolated cleanly; falling back to full file.")
+    return raw_code
+
 def get_atomic_breakdown(function_name: str, function_source: str) -> CodeDecomposition:
-    """Passes the raw function code to Groq and demands a structured atomic breakdown."""
+    """Passes the isolated function code to Groq and demands a structured atomic breakdown."""
     
     prompt = f"""
     You are the core engine of the Atomic Orchestrator. 
@@ -52,7 +72,7 @@ def get_atomic_breakdown(function_name: str, function_source: str) -> CodeDecomp
         response_model=CodeDecomposition,
         messages=[{"role": "user", "content": prompt}],
         temperature=0.2,
-        max_tokens=8192
+        max_tokens=4096
     )
     return response
 
@@ -64,8 +84,8 @@ def generate_mermaid_chart(result: CodeDecomposition):
     print("  classDef val fill:#f9f,stroke:#333,stroke-width:2px;")
     print("  classDef state fill:#bbf,stroke:#333,stroke-width:2px;")
     print("  classDef side fill:#fbb,stroke:#333,stroke-width:2px;")
-
     
+    # 1. Generate Nodes
     for step in result.atomic_steps:
         style_class = "state"
         if "Validation" in step.category:
@@ -76,65 +96,27 @@ def generate_mermaid_chart(result: CodeDecomposition):
         print(f'  Step{step.step_number}["Step {step.step_number}: {step.title}"]')
         print(f'  class Step{step.step_number} {style_class};')
 
-
+    # 2. Generate Impact Arrows
     for step in result.atomic_steps:
         for affected in step.affects_steps:
             print(f"  Step{step.step_number} --> Step{affected}")
             
     print("```\n")
-    
-
-
-def extract_function_source(raw_code: str, function_name: str) -> str:
-    """Extract only the requested function using Python AST."""
-
-    tree = ast.parse(raw_code)
-
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if node.name == function_name:
-                source = ast.get_source_segment(raw_code, node)
-
-                if source:
-                    return source
-
-    raise ValueError(
-        f"Function '{function_name}' not found in source code."
-    )
 
 def analyze_and_decompose_file(raw_code: str, function_to_parse: str):
-
-    try:
-        tree = ast.parse(raw_code)
-
-    except SyntaxError as e:
-        print(f"[!] Syntax Error: {e}")
-        return
-
-    print("  -> AST Structure Generated Successfully.")
-
-    function_source = extract_function_source(
-        raw_code,
-        function_to_parse
-    )
-
-    print(
-        f"  -> Extracted function: {function_to_parse}"
-    )
-
+    """Slices the target function via AST, runs decomposition, and builds visualization maps."""
+    print(f"  -> Extracting '{function_to_parse}()' via AST...")
+    sliced_code = extract_function_source(raw_code, function_to_parse)
+    print(f"  -> Token diet: Reduced payload from {len(raw_code)} chars to {len(sliced_code)} chars.")
     print("  -> Contacting Breakdown Engine...")
-
-    decomposition_result = get_atomic_breakdown(
-        function_to_parse,
-        function_source
-    )
-
+    
+    decomposition_result = get_atomic_breakdown(function_to_parse, sliced_code)
+    
     print("\n==================================================")
     print("🎨 GENERATING INTERACTIVE VISUALIZATION CONTRACT")
     print("==================================================")
-
+    
     generate_mermaid_chart(decomposition_result)
-
 
 if __name__ == "__main__":
     from repo_crawler import RepositoryCrawler
@@ -147,9 +129,7 @@ if __name__ == "__main__":
     
     if target_file in live_codebase:
         print(f"\n⚡ Running Structural Breakdown Pipeline on: {target_file} -> {target_function}()...")
-        
         raw_code_content = live_codebase[target_file]
-        
         analyze_and_decompose_file(raw_code_content, target_function)
     else:
         print(f"[!] Target file '{target_file}' not found by repository crawler.")
