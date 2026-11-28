@@ -16,3 +16,6 @@ WorkAtom-doc.xml
 # Local IDE Settings
 .vscode/
 .idea/
+
+# Tree-sitter RepoMap mtime cache
+.workatom.tags.cache/
