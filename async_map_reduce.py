@@ -4,9 +4,7 @@ import asyncio
 import time
 from typing import List, Dict, Any
 from pydantic import BaseModel, Field
-import instructor
-from openai import AsyncOpenAI
-
+from llm_gateway import gateway
 from repo_crawler import RepositoryCrawler
 from repo_map_engine import RepoMapEngine
 
@@ -33,14 +31,6 @@ class SystemArchitectureMap(BaseModel):
     module_index: List[FileSummary]
 
 
-async_client = instructor.from_openai(
-    AsyncOpenAI(
-        base_url="https://api.groq.com/openai/v1",
-        api_key=os.environ.get("GROQ_API_KEY"),
-    ),
-    mode=instructor.Mode.JSON,
-)
-
 
 async def build_architecture_from_repomap(
     target_dir: str,
@@ -64,16 +54,18 @@ async def build_architecture_from_repomap(
         f"in {time.time() - start_time:.2f}s"
     )
 
+    # Cap LLM summaries to the top 15 files so output JSON never exceeds max_tokens on huge repos
+    top_files = list(codebase.keys())[:15]
     structural_manifest = "\n".join(
         f"- {fname} | Symbols: {map_bundle['exported_symbols'].get(fname, [])} "
         f"| Dependencies: {map_bundle['dependencies_by_file'].get(fname, [])}"
-        for fname in codebase.keys()
+        for fname in top_files
     )
 
     prompt = f"""
     You are the Lead Systems Architect. Analyze this PageRank-ordered, AST-elided repository map
     and structural dependency manifest. Produce a unified global architecture summary and a
-    one-sentence core purpose for each module.
+    one-sentence core purpose for each listed module.
 
     Dependency Manifest:
     {structural_manifest}
@@ -84,12 +76,12 @@ async def build_architecture_from_repomap(
     ```
     """
 
-    architecture_map = await async_client.chat.completions.create(
-        model="openai/gpt-oss-20b",
-        response_model=SystemArchitectureMap,
+    architecture_map = await gateway.complete_async(
         messages=[{"role": "user", "content": prompt}],
+        response_model=SystemArchitectureMap,
         temperature=0.2,
-        max_tokens=2048,
+        max_tokens=3072,
+        prefer_non_reasoning=True,
     )
 
     # Guarantee deterministic AST symbols & dependencies on every FileSummary

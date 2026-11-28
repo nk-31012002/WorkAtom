@@ -4,10 +4,9 @@ import os
 import re
 from typing import Dict, List, Optional
 from pydantic import BaseModel, Field
-import instructor
-from openai import OpenAI
 from tree_sitter_language_pack import get_parser
 
+from llm_gateway import gateway
 from repo_map_engine import EXT_TO_LANG, Tag
 
 
@@ -30,14 +29,6 @@ class CodeDecomposition(BaseModel):
     atomic_steps: List[AtomicWorkUnit]
 
 
-# 2. Initialize the Structured LLM Client configured for GROQ
-client = instructor.from_openai(
-    OpenAI(
-        base_url="https://api.groq.com/openai/v1",
-        api_key=os.environ.get("GROQ_API_KEY"),
-    ),
-    mode=instructor.Mode.JSON,
-)
 
 
 def _find_node_by_function_name(node, function_name: str, source_bytes: bytes):
@@ -149,14 +140,12 @@ def get_atomic_breakdown(function_name: str, function_source: str) -> CodeDecomp
     ```
     """
 
-    response = client.chat.completions.create(
-        model="openai/gpt-oss-120b",
-        response_model=CodeDecomposition,
-        messages=[{"role": "user", "content": prompt}],
-        temperature=0.2,
-        max_tokens=4096,
-    )
-    return response
+    return gateway.complete_sync(
+            messages=[{"role": "user", "content": prompt}],
+            response_model=CodeDecomposition,
+            temperature=0.2,
+            max_tokens=4096,
+        )
 
 
 def generate_mermaid_chart(result: CodeDecomposition):

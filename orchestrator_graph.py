@@ -2,11 +2,10 @@ import os
 from typing import List, Dict, Any, TypedDict, Annotated
 import operator
 from pydantic import BaseModel, Field
-from langchain_core.messages import BaseMessage
-from langchain_groq import ChatGroq
 import json
 from langgraph.graph import StateGraph, END
-from langchain_core.prompts import ChatPromptTemplate
+
+from llm_gateway import gateway
 
 class AgentState(TypedDict):
     """The shared, stateful memory passed between our specialized agents."""
@@ -40,12 +39,6 @@ class CriticVerdict(BaseModel):
 if not os.environ.get("GROQ_API_KEY"):
     print("[!] Warning: GROQ_API_KEY environment variable not detected.")
 
-llm = ChatGroq(
-    model="openai/gpt-oss-120b",
-    temperature=0.1,  
-    max_tokens=4096,
-    groq_api_key=os.environ.get("GROQ_API_KEY")
-)
 
 print("\n--- Phase 2 Agentic State Machinery Initialized ---")
 
@@ -54,33 +47,34 @@ def decomposer_agent_node(state: AgentState) -> Dict[str, Any]:
     """Agent 1: Ingests the raw code and builds the initial structural step mapping."""
     print(f"\n[Agent -> Decomposer] Slicing function '{state['function_name']}'...")
     
-    prompt = ChatPromptTemplate.from_messages([
-        ("system", (
-            "You are an expert Systems Architect. Break down the provided raw Python function into "
-            "clear, sequential steps.\n\n"
-            "CRITICAL RULES:\n"
-            "1. Strip out code variable jargon; use business operational English.\n"
-            "2. Map data flow impacts via 'affects_steps' to show downstream dependencies.\n"
-            "3. If the Critic Agent gave you feedback, you MUST use it to rewrite and improve the steps.\n"
-            "4. Respond ONLY with valid JSON matching this exact structure:\n"
-            "{{\"function_name\": \"...\", \"is_valid_atomicity\": true, \"reasons_for_rejection\": \"\", "
-            "\"refined_steps\": [{{\"step_number\": 1, \"title\": \"...\", \"category\": \"...\", \"explanation\": \"...\", \"affects_steps\": [2]}}]}}"
-        )),
-        ("user", (
-            "Target Function: {function_name}\n"
-            "Critic Feedback: {feedback}\n\n"
-            "Raw Source Code:\n```python\n{code}\n```"
-        ))
-    ])
-    
-    structured_llm = llm.with_structured_output(VerifiedDecomposition, method="json_mode")
-    chain = prompt | structured_llm
-    
-    response = chain.invoke({
-        "function_name": state["function_name"],
-        "feedback": state.get("critic_feedback", "None. This is your first attempt."),
-        "code": state["raw_code"]
-    })
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "You are an expert Systems Architect. Break down the provided raw function into "
+                "clear, sequential steps.\n\n"
+                "CRITICAL RULES:\n"
+                "1. Strip out code variable jargon; use business operational English.\n"
+                "2. Map data flow impacts via 'affects_steps' to show downstream dependencies.\n"
+                "3. If the Critic Agent gave you feedback, you MUST use it to rewrite and improve the steps."
+            ),
+        },
+        {
+            "role": "user",
+            "content": (
+                f"Target Function: {state['function_name']}\n"
+                f"Critic Feedback: {state.get('critic_feedback', 'None. This is your first attempt.')}\n\n"
+                f"Raw Source Code:\n```\n{state['raw_code']}\n```"
+            ),
+        },
+    ]
+
+    response = gateway.complete_sync(
+        messages=messages,
+        response_model=VerifiedDecomposition,
+        temperature=0.1,
+        max_tokens=4096,
+    )
     
     steps_dict = [step.model_dump() for step in response.refined_steps]
     
@@ -96,23 +90,27 @@ def critic_agent_node(state: AgentState) -> Dict[str, Any]:
     current_steps = state["current_decomposition"].get("steps", [])
     steps_str = json.dumps(current_steps, indent=2)
     
-    prompt = ChatPromptTemplate.from_messages([
-        ("system", (
-            "You are a strict QA Engineering Lead. Your task is to evaluate the generated work breakdown.\n\n"
-            "REJECTION CRITERIA:\n"
-            "1. Reject if ANY single step takes more than 3 days of effort (e.g., combines calculations with logging).\n"
-            "2. Reject if 'affects_steps' references non-existent step indices or defaults to generic sequences.\n"
-            "3. Reject if code variables are leaking into descriptions.\n\n"
-            "Respond ONLY with valid JSON matching this exact structure:\n"
-            "{{\"is_valid_atomicity\": true, \"reasons_for_rejection\": \"...\"}}"
-        )),
-        ("user", "Evaluate these steps:\n{steps}")
-    ])
-    
-    structured_llm = llm.with_structured_output(CriticVerdict, method="json_mode")
-    chain = prompt | structured_llm
-    
-    verdict = chain.invoke({"steps": steps_str})
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "You are a strict QA Engineering Lead. Your task is to evaluate the generated work breakdown.\n\n"
+                "REJECTION CRITERIA:\n"
+                "1. Reject if ANY single step takes more than 3 days of effort (e.g., combines calculations with logging).\n"
+                "2. Reject if 'affects_steps' references non-existent step indices or defaults to generic sequences.\n"
+                "3. Reject if code variables are leaking into descriptions."
+            ),
+        },
+        {"role": "user", "content": f"Evaluate these steps:\n{steps_str}"},
+    ]
+
+    verdict = gateway.complete_sync(
+        messages=messages,
+        response_model=CriticVerdict,
+        temperature=0.1,
+        max_tokens=1024,
+        prefer_non_reasoning=True,
+    )
     
     if verdict.is_valid_atomicity or state["iterations"] >= 3:
         print("  >>> [Verdict] APPROVED. Moving to completion.")

@@ -17,5 +17,6 @@ WorkAtom-doc.xml
 .vscode/
 .idea/
 
-# Tree-sitter RepoMap mtime cache
+# Tree-sitter RepoMap mtime cache and Local AST & LLM Response Caches
 .workatom.tags.cache/
+.workatom.llm.cache/
