@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field
 import json
 from langgraph.graph import StateGraph, END
 
+from code_chunker import chunk_code
 from llm_gateway import gateway
 from parser_mvp import extract_function_source
 from repo_map_engine import RepoMapEngine
@@ -49,12 +50,17 @@ def decomposer_agent_node(state: AgentState) -> Dict[str, Any]:
     """Agent 1: Ingests the sliced function code and builds the initial structural step mapping."""
     print(f"\n[Agent -> Decomposer] Slicing function '{state['function_name']}'...")
 
-    # Safety guard: if a caller passed an unsliced full file, slice it on the fly
+    # Safety guard: slice target function and enforce token-aware AST chunking
+    filename = state.get("filename", "target.py")
     target_code = extract_function_source(
         state["raw_code"],
         state["function_name"],
-        filename=state.get("filename", "target.py"),
+        filename=filename,
     )
+    chunks = chunk_code(target_code, filename=filename, max_chunk_tokens=1500)
+    if len(chunks) > 1:
+        print(f"  🧩 [Code Chunker] Bounded '{state['function_name']}' across {len(chunks)} semantic chunks.")
+        target_code = "\n\n# --- Next Semantic Chunk ---\n".join(c.content for c in chunks[:2])
     
     messages = [
         {

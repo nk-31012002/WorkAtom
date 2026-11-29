@@ -6,6 +6,7 @@ from typing import Dict, List, Optional
 from pydantic import BaseModel, Field
 from tree_sitter_language_pack import get_parser
 
+from code_chunker import chunk_code, count_tokens
 from llm_gateway import gateway
 from repo_map_engine import EXT_TO_LANG, Tag
 
@@ -182,33 +183,72 @@ def extract_function_source(
     return sliced
 
 
-def get_atomic_breakdown(function_name: str, function_source: str) -> CodeDecomposition:
-    """Passes the isolated function code to Groq and demands a structured atomic breakdown."""
-    prompt = f"""
-    You are the core engine of the Atomic Orchestrator. 
-    Your job is to take complex, entangled enterprise code and break it down into clean, 
-    sequential "Atomic Work Units" so a brand new junior engineer or non-technical teammate 
-    can understand exactly what is happening under the hood.
-
-    Rules:
-    1. Strip away all raw variable names, code syntax (like loops, arrays, dicts) in the explanations.
-    2. Translate technical jargon into plain, operational business logic.
-    3. Keep steps completely distinct and sequential.
-    4. For each step, analyze which *future* step numbers will be impacted or affected if this step's variables or logic change, and put them in 'affects_steps'.
-
-    Target Function Name: {function_name}
-    Raw Code:
-    ```
-    {function_source}
-    ```
+def get_atomic_breakdown(
+    function_name: str,
+    function_source: str,
+    filename: str = "target.py",
+    max_chunk_tokens: int = 1200,
+) -> CodeDecomposition:
     """
+    Passes the isolated function code to Groq. If the function exceeds `max_chunk_tokens`,
+    splits it into semantic AST chunks via `code_chunker.py` and merges the sequential steps.
+    """
+    chunks = chunk_code(function_source, filename=filename, max_chunk_tokens=max_chunk_tokens)
+    if len(chunks) > 1:
+        print(
+            f"  🧩 [Code Chunker] Split '{function_name}' (~{count_tokens(function_source)} tokens) "
+            f"into {len(chunks)} semantic AST chunks."
+        )
 
-    return gateway.complete_sync(
+    merged_steps: List[AtomicWorkUnit] = []
+    purposes: List[str] = []
+    step_offset = 0
+
+    for idx, ch in enumerate(chunks, 1):
+        chunk_note = f" (Chunk {idx}/{len(chunks)}, lines {ch.start_line + 1}-{ch.end_line + 1})" if len(chunks) > 1 else ""
+        prompt = f"""
+        You are the core engine of the Atomic Orchestrator. 
+        Your job is to take complex, entangled enterprise code and break it down into clean, 
+        sequential "Atomic Work Units" so a brand new junior engineer or non-technical teammate 
+        can understand exactly what is happening under the hood.
+
+        Rules:
+        1. Strip away all raw variable names, code syntax (like loops, arrays, dicts) in the explanations.
+        2. Translate technical jargon into plain, operational business logic.
+        3. Keep steps completely distinct and sequential starting at step_number 1 for this snippet.
+        4. For each step, analyze which *future* step numbers in this snippet will be impacted if this step's logic changes, and put them in 'affects_steps'.
+
+        Target Function Name: {function_name}{chunk_note}
+        Raw Code:
+        ```
+        {ch.content}
+        ```
+        """
+
+        part = gateway.complete_sync(
             messages=[{"role": "user", "content": prompt}],
             response_model=CodeDecomposition,
             temperature=0.2,
             max_tokens=4096,
         )
+        purposes.append(part.high_level_purpose)
+        for s in part.atomic_steps:
+            merged_steps.append(
+                AtomicWorkUnit(
+                    step_number=s.step_number + step_offset,
+                    title=s.title,
+                    clear_explanation=s.clear_explanation,
+                    category=s.category,
+                    affects_steps=[a + step_offset for a in s.affects_steps if a > s.step_number],
+                )
+            )
+        step_offset = len(merged_steps)
+
+    return CodeDecomposition(
+        function_name=function_name,
+        high_level_purpose=" ".join(dict.fromkeys(purposes)),
+        atomic_steps=merged_steps,
+    )
 
 
 def generate_mermaid_chart(result: CodeDecomposition):

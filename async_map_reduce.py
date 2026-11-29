@@ -4,6 +4,7 @@ import asyncio
 import time
 from typing import List, Dict, Any
 from pydantic import BaseModel, Field
+from code_chunker import chunk_code
 from llm_gateway import gateway
 from repo_crawler import RepositoryCrawler
 from repo_map_engine import RepoMapEngine
@@ -80,7 +81,7 @@ async def build_architecture_from_repomap(
 
     Ranked Structural Repository Map:
     ```text
-    {map_bundle['repo_map_text']}
+    {chunk_code(map_bundle['repo_map_text'], filename='repo_map.txt', max_chunk_tokens=max_map_tokens)[0].content if map_bundle['repo_map_text'].strip() else ''}
     ```
     """
 
