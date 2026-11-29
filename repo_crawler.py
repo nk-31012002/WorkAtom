@@ -26,6 +26,8 @@ class RepositoryCrawler:
             dirs[:] = [d for d in dirs if d not in self.ignored_dirs]
             
             for file in files:
+                if ".gen." in file or file.endswith(".d.ts"):
+                    continue
                 ext = os.path.splitext(file)[1]
                 if ext in self.supported_extensions:
                     full_path = os.path.join(root, file)

@@ -54,8 +54,16 @@ async def build_architecture_from_repomap(
         f"in {time.time() - start_time:.2f}s"
     )
 
-    # Cap LLM summaries to the top 15 files so output JSON never exceeds max_tokens on huge repos
-    top_files = list(codebase.keys())[:15]
+    # Prioritize the top 15 files ranked highest in the PageRank RepoMap instead of alphabetical order
+    ranked_files = [
+        line[:-1]
+        for line in map_bundle["repo_map_text"].splitlines()
+        if line.endswith(":") and line[:-1] in codebase
+    ]
+    for fname in codebase.keys():
+        if fname not in ranked_files:
+            ranked_files.append(fname)
+    top_files = ranked_files[:15]
     structural_manifest = "\n".join(
         f"- {fname} | Symbols: {map_bundle['exported_symbols'].get(fname, [])} "
         f"| Dependencies: {map_bundle['dependencies_by_file'].get(fname, [])}"
