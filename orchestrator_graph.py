@@ -9,6 +9,7 @@ from code_chunker import chunk_code
 from llm_gateway import gateway
 from parser_mvp import extract_function_source
 from repo_map_engine import RepoMapEngine
+from token_budget import budget_manager
 
 class AgentState(TypedDict):
     """The shared, stateful memory passed between our specialized agents."""
@@ -57,7 +58,14 @@ def decomposer_agent_node(state: AgentState) -> Dict[str, Any]:
         state["function_name"],
         filename=filename,
     )
-    chunks = chunk_code(target_code, filename=filename, max_chunk_tokens=1500)
+    safe_code_budget = budget_manager.compute_available_code_budget(
+        system_prompt="You are an expert Systems Architect.",
+        instruction_overhead=state.get("critic_feedback", ""),
+        response_model=VerifiedDecomposition,
+        reserved_output_tokens=3072,
+        tpm_ceiling=8000,
+    )
+    chunks = chunk_code(target_code, filename=filename, max_chunk_tokens=safe_code_budget)
     if len(chunks) > 1:
         print(f"  🧩 [Code Chunker] Bounded '{state['function_name']}' across {len(chunks)} semantic chunks.")
         target_code = "\n\n# --- Next Semantic Chunk ---\n".join(c.content for c in chunks[:2])

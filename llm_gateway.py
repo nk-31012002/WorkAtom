@@ -16,6 +16,8 @@ from openai import AsyncOpenAI, OpenAI, RateLimitError, APITimeoutError, Interna
 from instructor.core.exceptions import IncompleteOutputException, InstructorRetryException
 from pydantic import BaseModel
 
+from token_budget import budget_manager
+
 T = TypeVar("T", bound=BaseModel)
 
 
@@ -88,17 +90,20 @@ class LLMGateway:
             for w in stale:
                 del self.usage[d_id][w]
 
-    def estimate_tokens(self, messages: List[Dict[str, Any]], max_tokens: int) -> int:
-        # LiteLLM framing: 3 tokens per message + 1 token per name + ~4 chars/token
-        prompt_tokens = 3
-        for msg in messages:
-            prompt_tokens += 3
-            if "name" in msg:
-                prompt_tokens += 1
-            content = msg.get("content", "")
-            if isinstance(content, str):
-                prompt_tokens += max(1, len(content) // 4)
-        return prompt_tokens + max_tokens
+    def estimate_tokens(
+        self,
+        messages: List[Dict[str, Any]],
+        max_tokens: int,
+        response_model: Optional[Type[BaseModel]] = None,
+        model: str = "openai/gpt-oss-120b",
+    ) -> int:
+        report = budget_manager.evaluate_request_budget(
+            messages=messages,
+            response_model=response_model,
+            model=model,
+            requested_max_tokens=max_tokens,
+        )
+        return report.total_estimated_input_tokens + report.effective_max_output_tokens
 
     def _make_cache_key(
         self,
@@ -190,7 +195,7 @@ class LLMGateway:
                 return response_model.model_validate_json(cached_raw)
 
         client = self._get_async_client()
-        est_tokens = self.estimate_tokens(messages, max_tokens)
+        est_tokens = self.estimate_tokens(messages, max_tokens, response_model=response_model)
         skip_ids: set[str] = set()
         max_attempts = len(self.deployments) * 2
 
@@ -209,17 +214,38 @@ class LLMGateway:
                 await asyncio.sleep(wait_time)
                 continue
 
+            report = budget_manager.evaluate_request_budget(
+                messages=messages,
+                response_model=response_model,
+                model=dep.model,
+                requested_max_tokens=max_tokens,
+            )
+            if not report.fits_context_window:
+                await self._reconcile_usage(dep.id, est_tokens, None)
+                skip_ids.add(dep.id)
+                print(
+                    f"[Token Budget] ⚠️ Request ({report.total_estimated_input_tokens} tok) exceeds "
+                    f"{dep.model} context window ({report.max_input_tokens}); skipping deployment."
+                )
+                continue
+
             try:
                 result, raw_completion = await client.chat.completions.create_with_completion(
                     model=dep.model,
                     response_model=response_model,
                     messages=messages,
                     temperature=temperature,
-                    max_tokens=max_tokens,
+                    max_tokens=report.effective_max_output_tokens,
                     max_retries=1,
                 )
-                actual_tokens = getattr(getattr(raw_completion, "usage", None), "total_tokens", None)
+                raw_usage = getattr(raw_completion, "usage", None)
+                actual_tokens = getattr(raw_usage, "total_tokens", None)
                 await self._reconcile_usage(dep.id, est_tokens, actual_tokens)
+                budget_manager.record_actual_usage(
+                    model=dep.model,
+                    estimated_input_tokens=report.total_estimated_input_tokens,
+                    raw_usage=raw_usage,
+                )
 
                 if use_cache:
                     try:

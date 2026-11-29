@@ -9,6 +9,7 @@ from tree_sitter_language_pack import get_parser
 from code_chunker import chunk_code, count_tokens
 from llm_gateway import gateway
 from repo_map_engine import EXT_TO_LANG, Tag
+from token_budget import budget_manager
 
 
 # 1. Define the Strict Atomic Output Schema
@@ -187,13 +188,19 @@ def get_atomic_breakdown(
     function_name: str,
     function_source: str,
     filename: str = "target.py",
-    max_chunk_tokens: int = 1200,
+    max_chunk_tokens: Optional[int] = None,
 ) -> CodeDecomposition:
     """
-    Passes the isolated function code to Groq. If the function exceeds `max_chunk_tokens`,
-    splits it into semantic AST chunks via `code_chunker.py` and merges the sequential steps.
+    Passes the isolated function code to Groq. Computes available input token budget dynamically
+    (accounting for prompt framing, JSON schema overhead, and reserved output tokens) before chunking.
     """
-    chunks = chunk_code(function_source, filename=filename, max_chunk_tokens=max_chunk_tokens)
+    dynamic_budget = max_chunk_tokens or budget_manager.compute_available_code_budget(
+        instruction_overhead=f"Target Function Name: {function_name}",
+        response_model=CodeDecomposition,
+        reserved_output_tokens=3072,
+        tpm_ceiling=8000,
+    )
+    chunks = chunk_code(function_source, filename=filename, max_chunk_tokens=dynamic_budget)
     if len(chunks) > 1:
         print(
             f"  🧩 [Code Chunker] Split '{function_name}' (~{count_tokens(function_source)} tokens) "

@@ -8,6 +8,7 @@ from code_chunker import chunk_code
 from llm_gateway import gateway
 from repo_crawler import RepositoryCrawler
 from repo_map_engine import RepoMapEngine
+from token_budget import budget_manager
 
 
 class FileSummary(BaseModel):
@@ -109,6 +110,13 @@ async def build_architecture_from_repomap(
                     else "Module indexed via AST structural map."
                 ),
             )
+        )
+
+    stats = budget_manager.summary_stats()
+    if stats["calls"] > 0:
+        print(
+            f"[Token Budget] 📊 Pre-call estimate drift: {stats['avg_input_drift']:+.1f} tokens "
+            f"(Total tracked: {stats['total_tokens']} tokens)"
         )
 
     architecture_map.total_files_processed = len(codebase)

@@ -5,6 +5,7 @@ from typing import Dict, List, Optional
 
 from tree_sitter_language_pack import get_parser
 from repo_map_engine import EXT_TO_LANG
+from token_budget import budget_manager
 
 
 @dataclass
@@ -44,23 +45,9 @@ FUNCTION_BODY_NODE_TYPES = {
     "statement_block",
 }
 
-# Exact-text token count cache to avoid repeated counting during recursive collapse
-_TOKEN_COUNT_CACHE: Dict[str, int] = {}
-
-
-def count_tokens(text: str) -> int:
-    """Fast deterministic token estimator (~4 chars/token with newline weight) + exact-text cache."""
-    if not text:
-        return 0
-    cached = _TOKEN_COUNT_CACHE.get(text)
-    if cached is not None:
-        return cached
-    # Conservative code token estimate (code symbols average ~3.5-4 chars/token)
-    tokens = max(1, (len(text) + 3) // 4)
-    if len(_TOKEN_COUNT_CACHE) > 4096:
-        _TOKEN_COUNT_CACHE.clear()
-    _TOKEN_COUNT_CACHE[text] = tokens
-    return tokens
+def count_tokens(text: str, model: str = "openai/gpt-oss-120b") -> int:
+    """Delegates to TokenBudgetManager's cached tiktoken counter."""
+    return budget_manager.count_text_tokens(text, model=model)
 
 
 def basic_line_chunker(
