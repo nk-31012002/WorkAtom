@@ -30,30 +30,77 @@ class CodeDecomposition(BaseModel):
 
 
 
+_AST_TREE_CACHE: Dict[tuple[str, int], object] = {}
+
+
+def _get_parsed_tree(lang_name: str, source_bytes: bytes):
+    """Caches parsed Tree-sitter syntax trees per (language, content hash) for fast multi-symbol slicing."""
+    cache_key = (lang_name, hash(source_bytes))
+    tree = _AST_TREE_CACHE.get(cache_key)
+    if tree is None:
+        parser = get_parser(lang_name)
+        tree = parser.parse(source_bytes)
+        if len(_AST_TREE_CACHE) > 256:
+            _AST_TREE_CACHE.clear()
+        _AST_TREE_CACHE[cache_key] = tree
+    return tree
+
+
+def _wrap_enclosing_declaration(node):
+    """Includes Python `decorated_definition` or JS/TS `export_statement` / `ambient_declaration` wrappers."""
+    curr = node
+    while getattr(curr, "parent", None) is not None:
+        parent = curr.parent
+        if parent.type in {"decorated_definition", "export_statement", "ambient_declaration"}:
+            curr = parent
+        else:
+            break
+    return curr
+
 
 def _find_node_by_function_name(node, function_name: str, source_bytes: bytes):
     target_types = {
+        # Python
         "function_definition",
-        "function_declaration",
-        "method_definition",
         "class_definition",
+        "type_alias_statement",
+        # JS / JSX / TS / TSX declarations
+        "function_declaration",
+        "generator_function_declaration",
+        "function_signature",
+        "method_definition",
+        "method_signature",
+        "abstract_method_signature",
         "class_declaration",
+        "abstract_class_declaration",
+        "interface_declaration",
+        "type_alias_declaration",
+        "enum_declaration",
     }
     if node.type in target_types:
         name_node = node.child_by_field_name("name")
         if name_node and source_bytes[name_node.start_byte : name_node.end_byte].decode("utf-8") == function_name:
-            return node
+            return _wrap_enclosing_declaration(node)
 
+    # JS/TS arrow functions, function expressions, class expressions, and React HOC calls (memo/forwardRef)
     if node.type == "variable_declarator":
         name_node = node.child_by_field_name("name")
         val_node = node.child_by_field_name("value")
+        callable_values = {
+            "arrow_function",
+            "function_expression",
+            "generator_function",
+            "class",
+            "call_expression",
+        }
         if (
             name_node
             and val_node
-            and val_node.type in {"arrow_function", "function_expression"}
+            and val_node.type in callable_values
             and source_bytes[name_node.start_byte : name_node.end_byte].decode("utf-8") == function_name
         ):
-            return node.parent or node
+            decl = node.parent if node.parent and node.parent.type in {"lexical_declaration", "variable_declaration"} else node
+            return _wrap_enclosing_declaration(decl)
 
     for child in node.children:
         found = _find_node_by_function_name(child, function_name, source_bytes)
@@ -70,17 +117,18 @@ def extract_function_source(
     all_tags_by_file: Optional[Dict[str, List[Tag]]] = None,
 ) -> str:
     """
-    Uses Tree-sitter (with Python AST fallback) to extract ONLY the requested function
-    across .py, .js, .jsx, .ts, and .tsx files, plus 1-line signatures of referenced helpers.
+    Uses Tree-sitter (with error-recovered partial ASTs and Python AST fallback) to extract ONLY
+    the requested symbol across .py, .js, .jsx, .ts, and .tsx files, plus helper signatures.
     """
     ext = os.path.splitext(filename)[1].lower() or ".py"
     lang_name = EXT_TO_LANG.get(ext, "python")
     sliced = None
 
     try:
-        parser = get_parser(lang_name)
         source_bytes = raw_code.encode("utf-8")
-        tree = parser.parse(source_bytes)
+        tree = _get_parsed_tree(lang_name, source_bytes)
+        if tree.root_node.has_error:
+            print(f"  ℹ️ [Tree-sitter] Syntax errors detected in '{filename}'; recovering partial AST.")
         matched = _find_node_by_function_name(tree.root_node, function_name, source_bytes)
         if matched is not None:
             sliced = source_bytes[matched.start_byte : matched.end_byte].decode("utf-8")
@@ -98,8 +146,23 @@ def extract_function_source(
             pass
 
     if not sliced:
-        print(f"  ⚠️ [AST Warning] Function '{function_name}' not isolated cleanly; falling back to full file.")
-        return raw_code
+        # Token-safe fallback: extract a bounded window around the symbol tag line instead of dumping the whole file
+        lines = raw_code.splitlines()
+        tag_line = None
+        if all_tags_by_file and filename in all_tags_by_file:
+            for t in all_tags_by_file[filename]:
+                if t.kind == "def" and t.name == function_name and t.line >= 0:
+                    tag_line = t.line
+                    break
+
+        if tag_line is not None:
+            start = max(0, tag_line - 5)
+            end = min(len(lines), tag_line + 80)
+            print(f"  ⚠️ [AST Fallback] Extracted bounded window ({start + 1}-{end}) around '{function_name}'.")
+            return "\n".join(lines[start:end])
+
+        print(f"  ⚠️ [AST Warning] '{function_name}' not isolated; using token-safe head slice (max 120 lines).")
+        return "\n".join(lines[:120])
 
     # Attach compact signatures of helper functions called inside `sliced`
     if codebase and all_tags_by_file:
