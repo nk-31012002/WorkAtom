@@ -1,11 +1,13 @@
 import os
-from typing import List, Dict, Any, TypedDict, Annotated
+from typing import List, Dict, Any, TypedDict, Annotated, Optional
 import operator
 from pydantic import BaseModel, Field
 import json
 from langgraph.graph import StateGraph, END
 
 from llm_gateway import gateway
+from parser_mvp import extract_function_source
+from repo_map_engine import RepoMapEngine
 
 class AgentState(TypedDict):
     """The shared, stateful memory passed between our specialized agents."""
@@ -44,8 +46,15 @@ print("\n--- Phase 2 Agentic State Machinery Initialized ---")
 
 
 def decomposer_agent_node(state: AgentState) -> Dict[str, Any]:
-    """Agent 1: Ingests the raw code and builds the initial structural step mapping."""
+    """Agent 1: Ingests the sliced function code and builds the initial structural step mapping."""
     print(f"\n[Agent -> Decomposer] Slicing function '{state['function_name']}'...")
+
+    # Safety guard: if a caller passed an unsliced full file, slice it on the fly
+    target_code = extract_function_source(
+        state["raw_code"],
+        state["function_name"],
+        filename=state.get("filename", "target.py"),
+    )
     
     messages = [
         {
@@ -64,7 +73,7 @@ def decomposer_agent_node(state: AgentState) -> Dict[str, Any]:
             "content": (
                 f"Target Function: {state['function_name']}\n"
                 f"Critic Feedback: {state.get('critic_feedback', 'None. This is your first attempt.')}\n\n"
-                f"Raw Source Code:\n```\n{state['raw_code']}\n```"
+                f"Raw Source Code:\n```\n{target_code}\n```"
             ),
         },
     ]
@@ -162,15 +171,33 @@ if __name__ == "__main__":
     
     if target_file in live_codebase:
         print(f"\n⚡ Starting Multi-Agent Orchestration Run [Phase 2] on: {target_file}...")
-        
+
+        target_func = "process_order"
+        raw_file_code = live_codebase[target_file]
+
+        # Build RepoMap tags so extract_function_source attaches 1-line helper signatures
+        map_engine = RepoMapEngine(".")
+        map_bundle = map_engine.build_repository_map(live_codebase)
+        sliced_code = extract_function_source(
+            raw_file_code,
+            target_func,
+            filename=target_file,
+            codebase=live_codebase,
+            all_tags_by_file=map_bundle["all_tags_by_file"],
+        )
+        print(
+            f"✂️  AST Slicer: Reduced payload from {len(raw_file_code)} chars "
+            f"to {len(sliced_code)} chars (with helper signatures)."
+        )
+
         initial_state = {
             "filename": target_file,
-            "raw_code": live_codebase[target_file],
-            "function_name": "process_order", 
+            "raw_code": sliced_code,
+            "function_name": target_func,
             "current_decomposition": {},
             "critic_feedback": "",
             "validation_passed": False,
-            "iterations": 0
+            "iterations": 0,
         }
         
         final_output = app.invoke(initial_state)
