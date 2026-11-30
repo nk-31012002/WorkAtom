@@ -1,5 +1,6 @@
 # parser_mvp.py
 import ast
+import asyncio
 import os
 import re
 from typing import Dict, List, Optional
@@ -207,37 +208,49 @@ def get_atomic_breakdown(
             f"into {len(chunks)} semantic AST chunks."
         )
 
+    async def _analyze_chunks_concurrently() -> List[CodeDecomposition]:
+        tasks = []
+        for idx, ch in enumerate(chunks, 1):
+            chunk_note = (
+                f" (Chunk {idx}/{len(chunks)}, lines {ch.start_line + 1}-{ch.end_line + 1})"
+                if len(chunks) > 1
+                else ""
+            )
+            prompt = f"""
+            You are the core engine of the Atomic Orchestrator. 
+            Your job is to take complex, entangled enterprise code and break it down into clean, 
+            sequential "Atomic Work Units" so a brand new junior engineer or non-technical teammate 
+            can understand exactly what is happening under the hood.
+
+            Rules:
+            1. Strip away all raw variable names, code syntax (like loops, arrays, dicts) in the explanations.
+            2. Translate technical jargon into plain, operational business logic.
+            3. Keep steps completely distinct and sequential starting at step_number 1 for this snippet.
+            4. For each step, analyze which *future* step numbers in this snippet will be impacted or affected if this step's logic changes, and put them in 'affects_steps'.
+
+            Target Function Name: {function_name}{chunk_note}
+            Raw Code:
+            ```
+            {ch.content}
+            ```
+            """
+            tasks.append(
+                gateway.complete_async(
+                    messages=[{"role": "user", "content": prompt}],
+                    response_model=CodeDecomposition,
+                    temperature=0.2,
+                    max_tokens=4096,
+                )
+            )
+        return await asyncio.gather(*tasks)
+
+    parts = asyncio.run(_analyze_chunks_concurrently())
+
     merged_steps: List[AtomicWorkUnit] = []
     purposes: List[str] = []
     step_offset = 0
 
-    for idx, ch in enumerate(chunks, 1):
-        chunk_note = f" (Chunk {idx}/{len(chunks)}, lines {ch.start_line + 1}-{ch.end_line + 1})" if len(chunks) > 1 else ""
-        prompt = f"""
-        You are the core engine of the Atomic Orchestrator. 
-        Your job is to take complex, entangled enterprise code and break it down into clean, 
-        sequential "Atomic Work Units" so a brand new junior engineer or non-technical teammate 
-        can understand exactly what is happening under the hood.
-
-        Rules:
-        1. Strip away all raw variable names, code syntax (like loops, arrays, dicts) in the explanations.
-        2. Translate technical jargon into plain, operational business logic.
-        3. Keep steps completely distinct and sequential starting at step_number 1 for this snippet.
-        4. For each step, analyze which *future* step numbers in this snippet will be impacted if this step's logic changes, and put them in 'affects_steps'.
-
-        Target Function Name: {function_name}{chunk_note}
-        Raw Code:
-        ```
-        {ch.content}
-        ```
-        """
-
-        part = gateway.complete_sync(
-            messages=[{"role": "user", "content": prompt}],
-            response_model=CodeDecomposition,
-            temperature=0.2,
-            max_tokens=4096,
-        )
+    for part in parts:
         purposes.append(part.high_level_purpose)
         for s in part.atomic_steps:
             merged_steps.append(
