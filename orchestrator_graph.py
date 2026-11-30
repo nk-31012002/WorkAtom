@@ -1,66 +1,87 @@
-import os
-from typing import List, Dict, Any, TypedDict, Annotated, Optional
-import operator
-from pydantic import BaseModel, Field
+# orchestrator_graph.py
 import json
-from langgraph.graph import StateGraph, END
+import os
+from typing import Any, Dict, List, TypedDict
+
+from langgraph.graph import END, START, StateGraph
+from pydantic import BaseModel, Field
 
 from code_chunker import chunk_code
 from llm_gateway import gateway
+from local_validator import validate_decomposition_locally
 from parser_mvp import extract_function_source
+from repo_crawler import RepositoryCrawler
 from repo_map_engine import RepoMapEngine
+from targeted_repair import repair_invalid_work_units
 from token_budget import budget_manager
 
-class AgentState(TypedDict):
-    """The shared, stateful memory passed between our specialized agents."""
-    filename: str                                # Target file being evaluated
-    raw_code: str                                # The raw string of source code
-    function_name: str                           # Name of the active function being parsed
-    current_decomposition: Dict[str, Any]        # The latest parsed Atomic Work Units JSON
-    critic_feedback: str                         # Notes from the Validator agent if a check fails
-    validation_passed: bool                      # Flag to determine if we exit the loop or retry
-    iterations: int                              
 
-class ImpactLink(BaseModel):
+# ==========================================
+# 1. STRICT PYDANTIC SCHEMAS
+# ==========================================
+class AtomicWorkUnit(BaseModel):
     step_number: int
     title: str
+    clear_explanation: str
     category: str
-    explanation: str
     affects_steps: List[int] = Field(
-        description="List of step numbers downstream that are directly impacted by this step's variable changes."
+        description="List of future step numbers that are directly impacted if this step changes."
     )
+
 
 class VerifiedDecomposition(BaseModel):
     function_name: str
-    is_valid_atomicity: bool = Field(description="True if NO single step covers more than 3 days of effort or combines distinct side effects.")
-    reasons_for_rejection: str = Field(description="If invalid, detailed breakdown of exactly which step failed and why.")
-    refined_steps: List[ImpactLink] = Field(description="The finalized or re-decomposed sequence of work units.")
-
-class CriticVerdict(BaseModel):
-    is_valid_atomicity: bool = Field(description="True if NO single step covers more than 3 days of effort or combines distinct side effects.")
-    reasons_for_rejection: str = Field(description="If invalid, detailed breakdown of exactly which step failed and why. Empty string if valid.")
-
-if not os.environ.get("GROQ_API_KEY"):
-    print("[!] Warning: GROQ_API_KEY environment variable not detected.")
+    high_level_purpose: str
+    atomic_steps: List[AtomicWorkUnit]
 
 
-print("\n--- Phase 2 Agentic State Machinery Initialized ---")
+class CriticEvaluation(BaseModel):
+    critic_status: str = Field(
+        description="'accepted' if accurate and complete; 'repairable' if specific steps need fixes; 'unrecoverable' if fundamentally broken."
+    )
+    invalid_step_numbers: List[int] = Field(
+        default_factory=list,
+        description="Specific step numbers needing targeted repair (empty if accepted).",
+    )
+    failure_reason: str = Field(
+        default="",
+        description="Actionable semantic feedback for the invalid steps. Empty if accepted.",
+    )
 
 
+# ==========================================
+# 2. LANGGRAPH STATE DEFINITION (LastValue Channels)
+# ==========================================
+class AgentState(TypedDict):
+    filename: str
+    raw_code: str
+    cached_target_code: str
+    function_name: str
+    current_decomposition: Dict[str, Any]
+    validated_steps: List[int]
+    invalid_step_numbers: List[int]
+    critic_status: str
+    failure_reason: str
+    retry_count: int
+    retry_limit: int
+
+
+# ==========================================
+# 3. AGENT NODES (Partial State Returns)
+# ==========================================
 def decomposer_agent_node(state: AgentState) -> Dict[str, Any]:
-    """Agent 1: Ingests the sliced function code and builds the initial structural step mapping."""
+    """Runs ONCE (START -> decomposer_node): slices target code and produces initial decomposition."""
     print(f"\n[Agent -> Decomposer] Slicing function '{state['function_name']}'...")
 
-    # Safety guard: slice target function and enforce token-aware AST chunking
     filename = state.get("filename", "target.py")
-    target_code = extract_function_source(
+    target_code = state.get("cached_target_code") or extract_function_source(
         state["raw_code"],
         state["function_name"],
         filename=filename,
     )
     safe_code_budget = budget_manager.compute_available_code_budget(
         system_prompt="You are an expert Systems Architect.",
-        instruction_overhead=state.get("critic_feedback", ""),
+        instruction_overhead="",
         response_model=VerifiedDecomposition,
         reserved_output_tokens=3072,
         tpm_ceiling=8000,
@@ -69,127 +90,215 @@ def decomposer_agent_node(state: AgentState) -> Dict[str, Any]:
     if len(chunks) > 1:
         print(f"  🧩 [Code Chunker] Bounded '{state['function_name']}' across {len(chunks)} semantic chunks.")
         target_code = "\n\n# --- Next Semantic Chunk ---\n".join(c.content for c in chunks[:2])
-    
-    messages = [
-        {
-            "role": "system",
-            "content": (
-                "You are an expert Systems Architect. Break down the provided raw function into "
-                "clear, sequential steps.\n\n"
-                "CRITICAL RULES:\n"
-                "1. Strip out code variable jargon; use business operational English.\n"
-                "2. Map data flow impacts via 'affects_steps' to show downstream dependencies.\n"
-                "3. If the Critic Agent gave you feedback, you MUST use it to rewrite and improve the steps."
-            ),
-        },
-        {
-            "role": "user",
-            "content": (
-                f"Target Function: {state['function_name']}\n"
-                f"Critic Feedback: {state.get('critic_feedback', 'None. This is your first attempt.')}\n\n"
-                f"Raw Source Code:\n```\n{target_code}\n```"
-            ),
-        },
-    ]
 
-    response = gateway.complete_sync(
-        messages=messages,
+    prompt = f"""
+    You are an expert Systems Architect. Decompose the function '{state['function_name']}' into sequential 'Atomic Work Units'.
+    For each step, analyze which future steps will be affected if this step changes (affects_steps).
+    Strip out raw code syntax from explanations and write plain operational business logic.
+
+    Target Source Code:
+    ```
+    {target_code}
+    ```
+    """
+
+    result = gateway.complete_sync(
+        messages=[{"role": "user", "content": prompt}],
         response_model=VerifiedDecomposition,
-        temperature=0.1,
-        max_tokens=4096,
+        temperature=0.2,
+        max_tokens=3072,
     )
-    
-    steps_dict = [step.model_dump() for step in response.refined_steps]
-    
+
+    # Partial update: stores `cached_target_code` once so subsequent nodes never re-parse raw_code
     return {
-        "current_decomposition": {"steps": steps_dict},
-        "iterations": state.get("iterations", 0) + 1
+        "cached_target_code": target_code,
+        "current_decomposition": result.model_dump(),
+        "validated_steps": [],
+        "invalid_step_numbers": [],
+        "critic_status": "pending",
+        "failure_reason": "",
+        "retry_count": 0,
     }
 
-def critic_agent_node(state: AgentState) -> Dict[str, Any]:
-    """Agent 2: Acts as a strict gatekeeper validating atomicity rules and step sizes."""
-    print("[Agent -> Critic Validator] Inspecting structural work boundaries...")
-    
-    current_steps = state["current_decomposition"].get("steps", [])
-    steps_str = json.dumps(current_steps, indent=2)
-    
-    messages = [
-        {
-            "role": "system",
-            "content": (
-                "You are a strict QA Engineering Lead. Your task is to evaluate the generated work breakdown.\n\n"
-                "REJECTION CRITERIA:\n"
-                "1. Reject if ANY single step takes more than 3 days of effort (e.g., combines calculations with logging).\n"
-                "2. Reject if 'affects_steps' references non-existent step indices or defaults to generic sequences.\n"
-                "3. Reject if code variables are leaking into descriptions."
-            ),
-        },
-        {"role": "user", "content": f"Evaluate these steps:\n{steps_str}"},
-    ]
 
-    verdict = gateway.complete_sync(
-        messages=messages,
-        response_model=CriticVerdict,
-        temperature=0.1,
-        max_tokens=1024,
-        prefer_non_reasoning=True,
-    )
-    
-    if verdict.is_valid_atomicity or state["iterations"] >= 3:
-        print("  >>> [Verdict] APPROVED. Moving to completion.")
-        return {"validation_passed": True, "critic_feedback": ""}
-    else:
-        print(f"  >>> [Verdict] REJECTED: {verdict.reasons_for_rejection}")
+def deterministic_validate_node(state: AgentState) -> Dict[str, Any]:
+    """Deterministic $0 gate: checks schema, step numbering, raw-syntax leaks, and NetworkX DAG."""
+    report = validate_decomposition_locally(state["current_decomposition"])
+    if report.is_valid:
+        print(f"[Local Validator] ✅ Structural & NetworkX DAG checks passed ($0 tokens, {len(report.valid_step_numbers)} steps valid).")
         return {
-            "validation_passed": False, 
-            "critic_feedback": verdict.reasons_for_rejection
+            "critic_status": "locally_valid",
+            "validated_steps": report.valid_step_numbers,
+            "invalid_step_numbers": [],
+            "failure_reason": "",
         }
 
-
-
-def route_next_node(state: AgentState) -> str:
-    """Evaluates state metrics to either loop back or close the network thread."""
-    if state["validation_passed"]:
-        return "complete"
-    else:
-        return "retry"
-
-workflow = StateGraph(AgentState)
-
-workflow.add_node("decomposer", decomposer_agent_node)
-workflow.add_node("critic", critic_agent_node)
-
-workflow.set_entry_point("decomposer")
-
-workflow.add_edge("decomposer", "critic")
-
-workflow.add_conditional_edges(
-    "critic",
-    route_next_node,
-    {
-        "retry": "decomposer",   
-        "complete": END          
+    print(
+        f"[Local Validator] ⚠️ Caught {len(report.issues)} structural issue(s) on steps "
+        f"{report.invalid_step_numbers} (skipping LLM Critic)."
+    )
+    return {
+        "critic_status": "locally_invalid",
+        "validated_steps": report.valid_step_numbers,
+        "invalid_step_numbers": report.invalid_step_numbers,
+        "failure_reason": report.format_feedback(),
     }
-)
-
-app = workflow.compile()
 
 
+def critic_agent_node(state: AgentState) -> Dict[str, Any]:
+    """Semantic LLM Critic: runs ONLY after deterministic validation passes."""
+    print("[Agent -> Critic Validator] Inspecting semantic work boundaries...")
+
+    # `cached_target_code` is automatically retained in state via LastValue channel
+    target_code = state["cached_target_code"]
+    prompt = f"""
+    You are a strict Code Quality & Logic Critic. Review the proposed Atomic Decomposition against the actual source code.
+
+    Verify:
+    1. Are any important conditional branches, error handlers, or state mutations completely missing?
+    2. Are the step titles and explanations accurate to the source code without raw code syntax?
+    3. Set `critic_status` to 'accepted' if valid, 'repairable' if specific steps need fixes, or 'unrecoverable' if fundamentally broken.
+    4. If 'repairable', list ONLY the specific `invalid_step_numbers` that need patching.
+
+    Target Function Code:
+    ```
+    {target_code}
+    ```
+
+    Proposed Decomposition JSON:
+    {json.dumps(state['current_decomposition'], indent=2)}
+    """
+
+    eval_result = gateway.complete_sync(
+        messages=[{"role": "user", "content": prompt}],
+        response_model=CriticEvaluation,
+        temperature=0.1,
+        max_tokens=1536,
+    )
+
+    if eval_result.critic_status == "accepted":
+        all_nums = [s["step_number"] for s in state["current_decomposition"].get("atomic_steps", [])]
+        print("  >>> [Verdict] ACCEPTED. Moving to completion.")
+        return {
+            "critic_status": "accepted",
+            "validated_steps": all_nums,
+            "invalid_step_numbers": [],
+            "failure_reason": "",
+        }
+
+    print(
+        f"  >>> [Verdict] {eval_result.critic_status.upper()} on steps "
+        f"{eval_result.invalid_step_numbers}: {eval_result.failure_reason}"
+    )
+    return {
+        "critic_status": eval_result.critic_status,
+        "invalid_step_numbers": eval_result.invalid_step_numbers,
+        "failure_reason": eval_result.failure_reason,
+    }
+
+
+def targeted_repair_node(state: AgentState) -> Dict[str, Any]:
+    """Aider-style delta repair: patches ONLY invalid steps and increments `retry_count`."""
+    next_retry = state["retry_count"] + 1
+    print(f"\n[Agent -> Targeted Repair] Retry {next_retry}/{state['retry_limit']}: patching steps {state['invalid_step_numbers']}...")
+
+    repaired = repair_invalid_work_units(
+        function_name=state["function_name"],
+        sliced_code=state["cached_target_code"],
+        decomposition=state["current_decomposition"],
+        invalid_step_numbers=state["invalid_step_numbers"],
+        failure_feedback=state["failure_reason"],
+    )
+
+    # Partial update: `cached_target_code` is omitted and stays preserved in state
+    return {
+        "current_decomposition": repaired,
+        "retry_count": next_retry,
+    }
+
+
+# ==========================================
+# 4. CONDITIONAL ROUTERS (Returning Node Names or END)
+# ==========================================
+def deterministic_router(state: AgentState) -> str:
+    if state["critic_status"] == "locally_valid":
+        return "critic"
+    if state["retry_count"] >= state["retry_limit"]:
+        print(f"[Orchestrator] ❌ Retry limit ({state['retry_limit']}) reached after local validation failure.")
+        return END
+    return "targeted_repair"
+
+
+def critic_router(state: AgentState) -> str:
+    if state["critic_status"] == "accepted":
+        return END
+    if state["critic_status"] == "unrecoverable":
+        print("[Orchestrator] ❌ Critic marked decomposition unrecoverable.")
+        return END
+    if state["retry_count"] >= state["retry_limit"]:
+        print(f"[Orchestrator] ❌ Retry limit ({state['retry_limit']}) reached after Critic rejection.")
+        return END
+    return "targeted_repair"
+
+
+# ==========================================
+# 5. GRAPH COMPILATION
+# ==========================================
+def build_orchestration_graph():
+    graph = StateGraph(AgentState)
+
+    graph.add_node("generate", decomposer_agent_node)
+    graph.add_node("deterministic_validate", deterministic_validate_node)
+    graph.add_node("critic", critic_agent_node)
+    graph.add_node("targeted_repair", targeted_repair_node)
+
+    # Generate once -> deterministic validation -> conditional routing
+    graph.add_edge(START, "generate")
+    graph.add_edge("generate", "deterministic_validate")
+
+    graph.add_conditional_edges(
+        "deterministic_validate",
+        deterministic_router,
+        {
+            "critic": "critic",
+            "targeted_repair": "targeted_repair",
+            END: END,
+        },
+    )
+
+    graph.add_conditional_edges(
+        "critic",
+        critic_router,
+        {
+            "targeted_repair": "targeted_repair",
+            END: END,
+        },
+    )
+
+    # Deliberately omits targeted_repair -> generate so initial generator never re-runs
+    graph.add_edge("targeted_repair", "deterministic_validate")
+
+    return graph.compile()
+
+
+# ==========================================
+# 6. EXECUTION ENTRYPOINT
+# ==========================================
 if __name__ == "__main__":
-    from repo_crawler import RepositoryCrawler
-    
+    print("--- Phase 2 Agentic State Machinery Initialized ---")
+    app = build_orchestration_graph()
+
     crawler = RepositoryCrawler(".")
     live_codebase = crawler.scan_repository()
-    
-    target_file = "target_code.py" 
-    
+
+    target_file = "target_code.py"
+
     if target_file in live_codebase:
         print(f"\n⚡ Starting Multi-Agent Orchestration Run [Phase 2] on: {target_file}...")
 
         target_func = "process_order"
         raw_file_code = live_codebase[target_file]
 
-        # Build RepoMap tags so extract_function_source attaches 1-line helper signatures
         map_engine = RepoMapEngine(".")
         map_bundle = map_engine.build_repository_map(live_codebase)
         sliced_code = extract_function_source(
@@ -204,27 +313,33 @@ if __name__ == "__main__":
             f"to {len(sliced_code)} chars (with helper signatures)."
         )
 
-        initial_state = {
+        initial_state: AgentState = {
             "filename": target_file,
             "raw_code": sliced_code,
+            "cached_target_code": sliced_code,
             "function_name": target_func,
             "current_decomposition": {},
-            "critic_feedback": "",
-            "validation_passed": False,
-            "iterations": 0,
+            "validated_steps": [],
+            "invalid_step_numbers": [],
+            "critic_status": "init",
+            "failure_reason": "",
+            "retry_count": 0,
+            "retry_limit": 2,
         }
-        
-        final_output = app.invoke(initial_state)
-        
+
+        final_state = app.invoke(initial_state)
+
         print("\n==================================================")
-        print("🎯 AGENTIC OPTIMIZATION COMPLETED")
-        print(f"Total Iterations Formed: {final_output['iterations']}")
+        print(f"🎯 AGENTIC OPTIMIZATION COMPLETED (Status: {final_state['critic_status'].upper()})")
+        print(f"Repair Retries Used: {final_state['retry_count']}/{final_state['retry_limit']}")
+        print(f"Validated Steps: {len(final_state['validated_steps'])}")
         print("==================================================")
-        
-        for step in final_output["current_decomposition"]["steps"]:
+
+        final_steps = final_state["current_decomposition"].get("atomic_steps", [])
+        for step in final_steps:
             print(f"\nStep {step['step_number']}: {step['title']}")
             print(f"  Category: {step['category']}")
             print(f"  Impacts Steps: {step['affects_steps']}")
-            print(f"  Explanation: {step['explanation']}")
+            print(f"  Explanation: {step['clear_explanation']}")
     else:
-        print(f"[!] Target file '{target_file}' not found by repository crawler.")
+        print(f"Could not find {target_file} in the repository.")
