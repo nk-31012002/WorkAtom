@@ -6,6 +6,7 @@ from typing import Any, Dict, List, TypedDict
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
 
+from cache_manager import CacheKeyDimensions, cache_manager
 from code_chunker import chunk_code
 from llm_gateway import gateway
 from local_validator import validate_decomposition_locally
@@ -70,7 +71,7 @@ class AgentState(TypedDict):
 # 3. AGENT NODES (Partial State Returns)
 # ==========================================
 def decomposer_agent_node(state: AgentState) -> Dict[str, Any]:
-    """Runs ONCE (START -> decomposer_node): slices target code and produces initial decomposition."""
+    """Runs ONCE (START -> decomposer_node): checks persistent cache first, else decomposes sliced code."""
     print(f"\n[Agent -> Decomposer] Slicing function '{state['function_name']}'...")
 
     filename = state.get("filename", "target.py")
@@ -79,6 +80,28 @@ def decomposer_agent_node(state: AgentState) -> Dict[str, Any]:
         state["function_name"],
         filename=filename,
     )
+
+    func_hash = cache_manager.calculate_hash(f"{state['function_name']}\n{target_code}")
+    persist_key = CacheKeyDimensions(
+        tenant_id="default",
+        artifact_type="verified_graph_decomposition",
+        content_hash=func_hash,
+        prompt_version="graph_v1",
+        schema_version="v1",
+    ).to_canonical_key()
+
+    cached_decomp = cache_manager.get_artifact(persist_key)
+    if cached_decomp is not None:
+        print(f"  ⚡ [Persistent Cache] HIT for '{state['function_name']}' (reusing verified decomposition).")
+        return {
+            "cached_target_code": target_code,
+            "current_decomposition": cached_decomp,
+            "validated_steps": [],
+            "invalid_step_numbers": [],
+            "critic_status": "pending",
+            "failure_reason": "",
+            "retry_count": 0,
+        }
     safe_code_budget = budget_manager.compute_available_code_budget(
         system_prompt="You are an expert Systems Architect.",
         instruction_overhead="",
@@ -178,7 +201,16 @@ def critic_agent_node(state: AgentState) -> Dict[str, Any]:
 
     if eval_result.critic_status == "accepted":
         all_nums = [s["step_number"] for s in state["current_decomposition"].get("atomic_steps", [])]
-        print("  >>> [Verdict] ACCEPTED. Moving to completion.")
+        func_hash = cache_manager.calculate_hash(f"{state['function_name']}\n{target_code}")
+        persist_key = CacheKeyDimensions(
+            tenant_id="default",
+            artifact_type="verified_graph_decomposition",
+            content_hash=func_hash,
+            prompt_version="graph_v1",
+            schema_version="v1",
+        ).to_canonical_key()
+        cache_manager.put_artifact(persist_key, state["current_decomposition"])
+        print("  >>> [Verdict] ACCEPTED. Saved to persistent cache & moving to completion.")
         return {
             "critic_status": "accepted",
             "validated_steps": all_nums,

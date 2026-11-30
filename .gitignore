@@ -20,3 +20,5 @@ WorkAtom-doc.xml
 # Tree-sitter RepoMap mtime cache and Local AST & LLM Response Caches
 .workatom.tags.cache/
 .workatom.llm.cache/
+.workatom.index.sqlite*
+.workatom.artifacts.cache/

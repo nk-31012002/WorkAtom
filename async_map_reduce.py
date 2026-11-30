@@ -4,7 +4,9 @@ import asyncio
 import time
 from typing import List, Dict, Any
 from pydantic import BaseModel, Field
+from cache_manager import cache_manager
 from code_chunker import chunk_code
+from incremental_indexer import IncrementalIndexer
 from llm_gateway import gateway
 from repo_crawler import RepositoryCrawler
 from repo_map_engine import RepoMapEngine
@@ -56,6 +58,27 @@ async def build_architecture_from_repomap(
         f"in {time.time() - start_time:.2f}s"
     )
 
+    # Continue-style 4-way incremental diff (mtime + SHA-256 + dependency invalidation)
+    indexer = IncrementalIndexer(root_dir=target_dir, artifact_id="repomap_summary_v1")
+    inc_plan = indexer.plan_changes(
+        codebase=codebase,
+        dependencies_by_file=map_bundle["dependencies_by_file"],
+        prompt_version="arch_v1",
+        schema_version="v1",
+    )
+    print(
+        f"[Incremental Indexer] ♻️ {inc_plan.cache_hits} cached/reused files | "
+        f"{inc_plan.cache_misses} new/modified files | "
+        f"{len(inc_plan.delete) + len(inc_plan.remove_tag)} removed"
+    )
+
+    # Load previously cached per-file summaries for unchanged / renamed (`addTag`) files
+    cached_summaries: Dict[str, str] = {}
+    for act in inc_plan.unchanged + inc_plan.add_tag:
+        art = cache_manager.get_artifact(act.cache_key)
+        if isinstance(art, dict) and art.get("core_purpose"):
+            cached_summaries[act.path] = art["core_purpose"]
+
     # Prioritize the top 15 files ranked highest in the PageRank RepoMap instead of alphabetical order
     ranked_files = [
         line[:-1]
@@ -94,23 +117,37 @@ async def build_architecture_from_repomap(
         prefer_non_reasoning=True,
     )
 
-    # Guarantee deterministic AST symbols & dependencies on every FileSummary
+    # Guarantee deterministic AST symbols & dependencies on every FileSummary, reusing cached purposes
     by_name = {m.filename: m for m in architecture_map.module_index}
     final_modules: List[FileSummary] = []
+    resolved_purpose_by_file: Dict[str, str] = {}
+
     for fname in codebase.keys():
         existing = by_name.get(fname)
+        purpose = (
+            existing.core_purpose
+            if existing
+            else cached_summaries.get(fname, "Module indexed via AST structural map.")
+        )
+        resolved_purpose_by_file[fname] = purpose
         final_modules.append(
             FileSummary(
                 filename=fname,
                 exported_functions=map_bundle["exported_symbols"].get(fname, []),
                 dependencies=map_bundle["dependencies_by_file"].get(fname, []),
-                core_purpose=(
-                    existing.core_purpose
-                    if existing
-                    else "Module indexed via AST structural map."
-                ),
+                core_purpose=purpose,
             )
         )
+
+    # Persist newly computed file entries in SQLite WAL & clean up deleted/renamed tags
+    computed_artifacts = {
+        act.cache_key: {
+            "core_purpose": resolved_purpose_by_file.get(act.path, "Module indexed via AST structural map."),
+            "deps": map_bundle["dependencies_by_file"].get(act.path, []),
+        }
+        for act in inc_plan.compute
+    }
+    indexer.commit_plan(inc_plan, computed_artifacts=computed_artifacts)
 
     stats = budget_manager.summary_stats()
     if stats["calls"] > 0:

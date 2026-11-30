@@ -1,16 +1,22 @@
 # parser_mvp.py
 import ast
 import asyncio
+import hashlib
 import os
 import re
-from typing import Dict, List, Optional
+import threading
+from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
 from tree_sitter_language_pack import get_parser
 
+from cache_manager import CacheKeyDimensions, cache_manager
 from code_chunker import chunk_code, count_tokens
 from llm_gateway import gateway
 from repo_map_engine import EXT_TO_LANG, Tag
 from token_budget import budget_manager
+
+DECOMPOSITION_PROMPT_VERSION = "v1.1"
+DECOMPOSITION_SCHEMA_VERSION = "v1.0"
 
 
 # 1. Define the Strict Atomic Output Schema
@@ -33,12 +39,13 @@ class CodeDecomposition(BaseModel):
 
 
 
-_AST_TREE_CACHE: Dict[tuple[str, int], object] = {}
+_AST_TREE_CACHE: Dict[tuple[str, str], object] = {}
 
 
 def _get_parsed_tree(lang_name: str, source_bytes: bytes):
-    """Caches parsed Tree-sitter syntax trees per (language, content hash) for fast multi-symbol slicing."""
-    cache_key = (lang_name, hash(source_bytes))
+    """Caches parsed Tree-sitter syntax trees per (language, deterministic SHA-256) for fast slicing."""
+    digest = hashlib.sha256(source_bytes).hexdigest()
+    cache_key = (lang_name, digest)
     tree = _AST_TREE_CACHE.get(cache_key)
     if tree is None:
         parser = get_parser(lang_name)
@@ -190,11 +197,28 @@ def get_atomic_breakdown(
     function_source: str,
     filename: str = "target.py",
     max_chunk_tokens: Optional[int] = None,
+    tenant_id: str = "default",
+    use_cache: bool = True,
 ) -> CodeDecomposition:
     """
-    Passes the isolated function code to Groq. Computes available input token budget dynamically
-    (accounting for prompt framing, JSON schema overhead, and reserved output tokens) before chunking.
+    Checks persistent content-addressed cache first; on cache miss, chunks the function
+    within the dynamic token budget, analyzes concurrently, and persists the result.
     """
+    func_hash = cache_manager.calculate_hash(f"{function_name}\n{function_source}")
+    persist_key = CacheKeyDimensions(
+        tenant_id=tenant_id,
+        artifact_type="atomic_breakdown",
+        content_hash=func_hash,
+        prompt_version=DECOMPOSITION_PROMPT_VERSION,
+        schema_version=DECOMPOSITION_SCHEMA_VERSION,
+    ).to_canonical_key()
+
+    if use_cache:
+        cached = cache_manager.get_artifact(persist_key)
+        if cached is not None:
+            print(f"  ⚡ [Persistent Cache] HIT for '{function_name}' ($0 tokens, 0ms LLM).")
+            return CodeDecomposition.model_validate(cached)
+
     dynamic_budget = max_chunk_tokens or budget_manager.compute_available_code_budget(
         instruction_overhead=f"Target Function Name: {function_name}",
         response_model=CodeDecomposition,
@@ -244,7 +268,26 @@ def get_atomic_breakdown(
             )
         return await asyncio.gather(*tasks)
 
-    parts = asyncio.run(_analyze_chunks_concurrently())
+    coro = _analyze_chunks_concurrently()
+    try:
+        asyncio.get_running_loop()
+        result_box: List[List[CodeDecomposition]] = []
+        err_box: List[BaseException] = []
+
+        def _runner() -> None:
+            try:
+                result_box.append(asyncio.run(coro))
+            except BaseException as exc:
+                err_box.append(exc)
+
+        worker = threading.Thread(target=_runner)
+        worker.start()
+        worker.join()
+        if err_box:
+            raise err_box[0]
+        parts = result_box[0]
+    except RuntimeError:
+        parts = asyncio.run(coro)
 
     merged_steps: List[AtomicWorkUnit] = []
     purposes: List[str] = []
@@ -264,11 +307,14 @@ def get_atomic_breakdown(
             )
         step_offset = len(merged_steps)
 
-    return CodeDecomposition(
+    final_res = CodeDecomposition(
         function_name=function_name,
         high_level_purpose=" ".join(dict.fromkeys(purposes)),
         atomic_steps=merged_steps,
     )
+    if use_cache:
+        cache_manager.put_artifact(persist_key, final_res.model_dump())
+    return final_res
 
 
 def generate_mermaid_chart(result: CodeDecomposition):

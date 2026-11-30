@@ -97,8 +97,13 @@ class LLMGateway:
         temperature: float,
         max_tokens: int,
         prefer_non_reasoning: bool,
+        tenant_id: str = "default",
+        prompt_version: str = "v1",
     ) -> str:
         payload = {
+            "tenant_id": tenant_id,
+            "models": [d.model for d in self.deployment_list],
+            "prompt_version": prompt_version,
             "schema": response_model.__name__,
             "schema_json": response_model.model_json_schema(),
             "messages": messages,
@@ -109,7 +114,7 @@ class LLMGateway:
         digest = hashlib.sha256(
             json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest()
-        return f"llm:{digest}"
+        return f"llm:{tenant_id}:{digest}"
 
     async def complete_async(
         self,
