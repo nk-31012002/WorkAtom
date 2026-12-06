@@ -130,6 +130,8 @@ def decomposer_agent_node(state: AgentState) -> Dict[str, Any]:
         response_model=VerifiedDecomposition,
         temperature=0.2,
         max_tokens=3072,
+        stage="atomic_breakdown",
+        agent_name="decomposer_agent",
     )
 
     # Partial update: stores `cached_target_code` once so subsequent nodes never re-parse raw_code
@@ -197,6 +199,8 @@ def critic_agent_node(state: AgentState) -> Dict[str, Any]:
         response_model=CriticEvaluation,
         temperature=0.1,
         max_tokens=1536,
+        stage="critic_validation",
+        agent_name="critic_agent",
     )
 
     if eval_result.critic_status == "accepted":

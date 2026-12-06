@@ -9,18 +9,15 @@ from typing import Any, Dict, List, Optional, Type, TypeVar
 
 import diskcache
 import instructor
-from openai import (
-    APITimeoutError,
-    AsyncOpenAI,
-    InternalServerError,
-    NotFoundError,
-    RateLimitError,
-)
-from instructor.core.exceptions import IncompleteOutputException, InstructorRetryException
+import time
+import uuid
+from openai import AsyncOpenAI
 from pydantic import BaseModel
 
 from rate_limiter import ModelDeployment, TokenAwareRateLimiter
+from retry_manager import retry_manager
 from token_budget import budget_manager
+from token_monitor import AttemptTelemetryEvent, token_monitor
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -71,6 +68,7 @@ class LLMGateway:
             AsyncOpenAI(
                 base_url="https://api.groq.com/openai/v1",
                 api_key=os.environ.get("GROQ_API_KEY"),
+                max_retries=0,
             ),
             mode=instructor.Mode.JSON,
         )
@@ -124,22 +122,39 @@ class LLMGateway:
         max_tokens: int = 3072,
         prefer_non_reasoning: bool = False,
         use_cache: bool = True,
+        stage: str = "general",
+        agent_name: str = "gateway",
     ) -> T:
+        request_id = uuid.uuid4().hex[:10]
+        primary_model = self.deployment_list[0].model
         cache_key = self._make_cache_key(
             messages, response_model, temperature, max_tokens, prefer_non_reasoning
         )
         if use_cache:
             cached_raw = self.cache.get(cache_key)
             if cached_raw is not None:
+                avoided_in = budget_manager.count_messages_tokens(messages, model=primary_model)
+                token_monitor.record_cache_hit(
+                    request_id=request_id,
+                    stage=stage,
+                    agent_name=agent_name,
+                    model=primary_model,
+                    avoided_prompt_tokens=avoided_in,
+                )
                 return response_model.model_validate_json(cached_raw)
 
         client = self._get_async_client()
         est_tokens = self.estimate_tokens(messages, max_tokens, response_model=response_model)
         skip_ids: set[str] = set()
-        max_attempts = len(self.deployments) * 2
+        max_attempts = retry_manager.max_request_attempts
+        schema_failures = 0
+        last_err: Optional[BaseException] = None
 
         async with self.limiter._get_semaphore():
             for attempt in range(max_attempts):
+                attempt_num = attempt + 1
+                is_retry = attempt_num > 1
+
                 ticket = await self.limiter.acquire_async(
                     est_tokens, skip_ids=skip_ids, prefer_non_reasoning=prefer_non_reasoning
                 )
@@ -160,6 +175,14 @@ class LLMGateway:
                     )
                     continue
 
+                reserved_for_attempt = report.total_estimated_input_tokens + report.effective_max_output_tokens
+                try:
+                    token_monitor.reserve_budget(reserved_for_attempt, stage=stage)
+                except Exception:
+                    self.limiter.release(ticket, None)
+                    raise
+
+                t0 = time.perf_counter()
                 try:
                     result, raw_completion = await client.chat.completions.create_with_completion(
                         model=dep.model,
@@ -167,15 +190,43 @@ class LLMGateway:
                         messages=messages,
                         temperature=temperature,
                         max_tokens=report.effective_max_output_tokens,
-                        max_retries=1,
+                        max_retries=0,
                     )
+                    latency_ms = (time.perf_counter() - t0) * 1000.0
                     raw_usage = getattr(raw_completion, "usage", None)
-                    actual_tokens = getattr(raw_usage, "total_tokens", None)
-                    self.limiter.release(ticket, actual_tokens)
-                    budget_manager.record_actual_usage(
+                    actual_total = getattr(raw_usage, "total_tokens", None)
+                    self.limiter.release(ticket, actual_total)
+
+                    rec = budget_manager.record_actual_usage(
                         model=dep.model,
                         estimated_input_tokens=report.total_estimated_input_tokens,
                         raw_usage=raw_usage,
+                    )
+                    prompt_toks = rec.actual_prompt_tokens if rec else report.total_estimated_input_tokens
+                    comp_toks = rec.actual_completion_tokens if rec else 0
+                    reason_toks = rec.estimated_reasoning_tokens if rec else 0
+                    tot_toks = rec.total_tokens if rec else (prompt_toks + comp_toks)
+
+                    token_monitor.commit_attempt(
+                        reserved_tokens=reserved_for_attempt,
+                        event=AttemptTelemetryEvent(
+                            run_id=token_monitor.run_id,
+                            request_id=request_id,
+                            tenant_id=token_monitor.tenant_id,
+                            stage=stage,
+                            agent_name=agent_name,
+                            attempt_number=attempt_num,
+                            is_retry=is_retry,
+                            model=dep.model,
+                            prompt_tokens=prompt_toks,
+                            completion_tokens=comp_toks,
+                            reasoning_tokens=reason_toks,
+                            total_tokens=tot_toks,
+                            cache_hit=False,
+                            is_estimated=(rec is None),
+                            latency_ms=round(latency_ms, 1),
+                            status="success",
+                        ),
                     )
 
                     if use_cache:
@@ -186,39 +237,69 @@ class LLMGateway:
 
                     return result
 
-                except IncompleteOutputException:
-                    # Reasoning tokens exhausted max_tokens; refund, skip reasoning models, and retry
+                except BaseException as err:
+                    last_err = err
+                    latency_ms = (time.perf_counter() - t0) * 1000.0
                     self.limiter.release(ticket, None)
-                    skip_ids.add(dep.id)
-                    prefer_non_reasoning = True
-                    max_tokens = min(max_tokens + 1024, 4096)
-                    print(f"[LLM Gateway] ⚠️ Output truncated on {dep.model}; falling back to non-reasoning model...")
 
-                except RateLimitError as err:
-                    self.limiter.release(ticket, None)
-                    cooldown_s = self.limiter.record_rate_limit_429(ticket, err)
-                    skip_ids.add(dep.id)
-                    print(
-                        f"[LLM Gateway] 🚦 429 Rate limit on {dep.model} "
-                        f"(cooldown {cooldown_s:.1f}s); routing to fallback..."
+                    decision = retry_manager.classify_exception(
+                        err=err,
+                        attempt_index=attempt,
+                        schema_failures_so_far=schema_failures,
+                    )
+                    if decision.error_category == "schema_validation":
+                        schema_failures += 1
+
+                    # Record estimated prompt tokens consumed by the dispatched wire attempt
+                    est_failed_prompt = report.total_estimated_input_tokens
+                    token_monitor.commit_attempt(
+                        reserved_tokens=reserved_for_attempt,
+                        event=AttemptTelemetryEvent(
+                            run_id=token_monitor.run_id,
+                            request_id=request_id,
+                            tenant_id=token_monitor.tenant_id,
+                            stage=stage,
+                            agent_name=agent_name,
+                            attempt_number=attempt_num,
+                            is_retry=is_retry,
+                            model=dep.model,
+                            prompt_tokens=est_failed_prompt,
+                            completion_tokens=0,
+                            reasoning_tokens=0,
+                            total_tokens=est_failed_prompt,
+                            cache_hit=False,
+                            is_estimated=True,
+                            latency_ms=round(latency_ms, 1),
+                            status="failed",
+                            error_type=decision.error_category,
+                        ),
                     )
 
-                except (NotFoundError, InstructorRetryException) as err:
-                    self.limiter.release(ticket, None)
-                    cd_key = f"{self.limiter.tenant_id}:{dep.id}:{dep.model}:cooldown"
-                    self.limiter.store.set_cooldown(cd_key, 300.0 if isinstance(err, NotFoundError) else 15.0)
-                    skip_ids.add(dep.id)
-                    print(f"[LLM Gateway] ⚠️ Model {dep.model} failed ({type(err).__name__}); routing to fallback...")
+                    if decision.error_category == "rate_limit":
+                        cd = self.limiter.record_rate_limit_429(ticket, err)
+                        print(f"[LLM Gateway] 🚦 429 on {dep.model} (cooldown {cd:.1f}s); routing to fallback...")
+                    elif decision.cooldown_s > 0:
+                        cd_key = f"{self.limiter.tenant_id}:{dep.id}:{dep.model}:cooldown"
+                        self.limiter.store.set_cooldown(cd_key, decision.cooldown_s)
 
-                except (APITimeoutError, InternalServerError):
-                    self.limiter.release(ticket, None)
-                    cd_key = f"{self.limiter.tenant_id}:{dep.id}:{dep.model}:cooldown"
-                    self.limiter.store.set_cooldown(cd_key, 10.0)
-                    skip_ids.add(dep.id)
-                    backoff = min(8.0, 0.5 * (2 ** attempt)) + (0.75 * random.random())
-                    await asyncio.sleep(backoff)
+                    if not decision.retryable or attempt_num >= max_attempts:
+                        print(f"[LLM Gateway] 🛑 Terminal/max-attempt stop ({decision.error_category}) on {dep.model}.")
+                        raise
 
-        raise RuntimeError("LLMGateway exhausted all deployment retries.")
+                    if decision.switch_deployment:
+                        skip_ids.add(dep.id)
+                    if decision.prefer_non_reasoning:
+                        prefer_non_reasoning = True
+                        max_tokens = min(max_tokens + 1024, 4096)
+
+                    print(
+                        f"[LLM Gateway] ⚠️ Attempt {attempt_num}/{max_attempts} failed "
+                        f"({decision.error_category}) on {dep.model}; retrying in {decision.backoff_s:.2f}s..."
+                    )
+                    if decision.backoff_s > 0:
+                        await asyncio.sleep(decision.backoff_s)
+
+        raise RuntimeError(f"LLMGateway exhausted {max_attempts} attempts.") from last_err
 
     def complete_sync(
         self,
@@ -228,8 +309,10 @@ class LLMGateway:
         max_tokens: int = 3072,
         prefer_non_reasoning: bool = False,
         use_cache: bool = True,
+        stage: str = "general",
+        agent_name: str = "gateway",
     ) -> T:
-        """Thread-safe synchronous wrapper so parser_mvp.py and orchestrator_graph.py share the exact same gateway."""
+        """Thread-safe synchronous wrapper preserving stage/agent telemetry across worker threads."""
         coro = self.complete_async(
             messages=messages,
             response_model=response_model,
@@ -237,6 +320,8 @@ class LLMGateway:
             max_tokens=max_tokens,
             prefer_non_reasoning=prefer_non_reasoning,
             use_cache=use_cache,
+            stage=stage,
+            agent_name=agent_name,
         )
         try:
             asyncio.get_running_loop()

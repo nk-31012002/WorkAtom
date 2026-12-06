@@ -157,6 +157,8 @@ async def _summarize_single_community(
                 temperature=0.2,
                 max_tokens=1024,
                 prefer_non_reasoning=True,
+                stage="module_reduce",
+                agent_name=f"cluster_{comm.community_id}",
             )
             interactions = "; ".join(out.key_interactions[:3])
             rendered = f"{out.module_name}: {out.architectural_role}"
@@ -179,6 +181,8 @@ async def _summarize_single_community(
                 temperature=0.2,
                 max_tokens=1024,
                 prefer_non_reasoning=True,
+                stage="module_reduce",
+                agent_name=f"cluster_{comm.community_id}",
             )
         final_rendered = f"{merged.module_name}: {merged.architectural_role}"
 
@@ -261,6 +265,8 @@ async def reduce_hierarchy_to_overview(
                     temperature=0.2,
                     max_tokens=1024,
                     prefer_non_reasoning=True,
+                    stage="repo_synthesis",
+                    agent_name="tree_summarizer",
                 )
                 return res.system_overview
 
@@ -280,5 +286,7 @@ async def reduce_hierarchy_to_overview(
         temperature=0.2,
         max_tokens=1200,
         prefer_non_reasoning=True,
+        stage="repo_synthesis",
+        agent_name="tree_summarizer",
     )
     return final_out.system_overview

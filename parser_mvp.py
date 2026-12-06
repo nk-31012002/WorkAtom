@@ -281,6 +281,8 @@ def get_atomic_breakdown(
                     response_model=CodeDecomposition,
                     temperature=0.2,
                     max_tokens=4096,
+                    stage="atomic_breakdown",
+                    agent_name="ast_decomposer",
                 )
             )
         return await asyncio.gather(*tasks)
