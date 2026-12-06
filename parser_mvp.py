@@ -22,6 +22,7 @@ from code_chunker import chunk_code, count_tokens
 from llm_gateway import gateway
 from repo_map_engine import EXT_TO_LANG, Tag
 from token_budget import budget_manager
+from validation_state import ValidationState, ValidationStatus
 
 DECOMPOSITION_PROMPT_VERSION = "v1.1"
 DECOMPOSITION_SCHEMA_VERSION = "v1.0"
@@ -360,6 +361,16 @@ def generate_mermaid_chart(result: CodeDecomposition):
             print(f"  Step{step.step_number} --> Step{affected}")
 
     print("```\n")
+
+
+def generate_verified_mermaid_chart(
+    result: CodeDecomposition,
+    validation_state: ValidationState | dict[str, Any],
+) -> None:
+    validation = ValidationState.from_graph_value(validation_state)
+    if validation.status is not ValidationStatus.APPROVED:
+        raise ValueError("A verified flowchart can only be rendered for an APPROVED decomposition.")
+    generate_mermaid_chart(result)
 
 
 def analyze_and_decompose_file(raw_code: str, function_to_parse: str, filename: str = "target_code.py"):

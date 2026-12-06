@@ -1,13 +1,14 @@
 # orchestrator_graph.py
 import json
 import os
-from typing import Any, Dict, List, TypedDict
+from typing import Any, Callable, Dict, List, Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from cache_manager import CacheKeyDimensions, cache_manager
 from code_chunker import chunk_code
+from failure_handler import failure_update
 from llm_gateway import gateway
 from local_validator import validate_decomposition_locally
 from parser_mvp import extract_function_source
@@ -15,12 +16,20 @@ from repo_crawler import RepositoryCrawler
 from repo_map_engine import RepoMapEngine
 from targeted_repair import repair_invalid_work_units
 from token_budget import budget_manager
+from validation_state import (
+    ValidationIssue,
+    ValidationOutcome,
+    ValidationState,
+    ValidationStatus,
+)
 
 
 # ==========================================
 # 1. STRICT PYDANTIC SCHEMAS
 # ==========================================
 class AtomicWorkUnit(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
     step_number: int
     title: str
     clear_explanation: str
@@ -31,13 +40,17 @@ class AtomicWorkUnit(BaseModel):
 
 
 class VerifiedDecomposition(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
     function_name: str
     high_level_purpose: str
     atomic_steps: List[AtomicWorkUnit]
 
 
 class CriticEvaluation(BaseModel):
-    critic_status: str = Field(
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    critic_status: Literal["accepted", "repairable", "unrecoverable"] = Field(
         description="'accepted' if accurate and complete; 'repairable' if specific steps need fixes; 'unrecoverable' if fundamentally broken."
     )
     invalid_step_numbers: List[int] = Field(
@@ -60,11 +73,52 @@ class AgentState(TypedDict):
     function_name: str
     current_decomposition: Dict[str, Any]
     validated_steps: List[int]
-    invalid_step_numbers: List[int]
-    critic_status: str
-    failure_reason: str
-    retry_count: int
-    retry_limit: int
+    validation_state: Dict[str, Any]
+
+
+def make_initial_agent_state(
+    filename: str,
+    raw_code: str,
+    function_name: str,
+    retry_limit: int = 2,
+) -> AgentState:
+    validation = ValidationState(retry_limit=retry_limit)
+    return {
+        "filename": filename,
+        "raw_code": raw_code,
+        "cached_target_code": "",
+        "function_name": function_name,
+        "current_decomposition": {},
+        "validated_steps": [],
+        "validation_state": validation.to_graph_value(),
+    }
+
+
+def _validation_state(state: AgentState) -> ValidationState:
+    return ValidationState.from_graph_value(state.get("validation_state"))
+
+
+def _decomposition_cache_key(function_name: str, target_code: str) -> str:
+    func_hash = cache_manager.calculate_hash(f"{function_name}\n{target_code}")
+    return CacheKeyDimensions(
+        tenant_id="default",
+        artifact_type="verified_graph_decomposition",
+        content_hash=func_hash,
+        prompt_version="graph_v1",
+        schema_version="v1",
+    ).to_canonical_key()
+
+
+def _failure_boundary(
+    node: Callable[[AgentState], Dict[str, Any]],
+) -> Callable[[AgentState], Dict[str, Any]]:
+    def guarded(state: AgentState) -> Dict[str, Any]:
+        try:
+            return node(state)
+        except Exception as exc:
+            return failure_update(state, exc)
+
+    return guarded
 
 
 # ==========================================
@@ -81,26 +135,19 @@ def decomposer_agent_node(state: AgentState) -> Dict[str, Any]:
         filename=filename,
     )
 
-    func_hash = cache_manager.calculate_hash(f"{state['function_name']}\n{target_code}")
-    persist_key = CacheKeyDimensions(
-        tenant_id="default",
-        artifact_type="verified_graph_decomposition",
-        content_hash=func_hash,
-        prompt_version="graph_v1",
-        schema_version="v1",
-    ).to_canonical_key()
+    persist_key = _decomposition_cache_key(state["function_name"], target_code)
 
     cached_decomp = cache_manager.get_artifact(persist_key)
     if cached_decomp is not None:
         print(f"  ⚡ [Persistent Cache] HIT for '{state['function_name']}' (reusing verified decomposition).")
+        validated_cache = VerifiedDecomposition.model_validate(cached_decomp)
         return {
             "cached_target_code": target_code,
-            "current_decomposition": cached_decomp,
+            "current_decomposition": validated_cache.model_dump(),
             "validated_steps": [],
-            "invalid_step_numbers": [],
-            "critic_status": "pending",
-            "failure_reason": "",
-            "retry_count": 0,
+            "validation_state": _validation_state(state)
+            .transition(ValidationStatus.VALIDATING)
+            .to_graph_value(),
         }
     safe_code_budget = budget_manager.compute_available_code_budget(
         system_prompt="You are an expert Systems Architect.",
@@ -130,43 +177,62 @@ def decomposer_agent_node(state: AgentState) -> Dict[str, Any]:
         response_model=VerifiedDecomposition,
         temperature=0.2,
         max_tokens=3072,
-        stage="atomic_breakdown",
-        agent_name="decomposer_agent",
     )
 
-    # Partial update: stores `cached_target_code` once so subsequent nodes never re-parse raw_code
     return {
         "cached_target_code": target_code,
         "current_decomposition": result.model_dump(),
         "validated_steps": [],
-        "invalid_step_numbers": [],
-        "critic_status": "pending",
-        "failure_reason": "",
-        "retry_count": 0,
+        "validation_state": _validation_state(state)
+        .transition(ValidationStatus.VALIDATING)
+        .to_graph_value(),
     }
 
 
 def deterministic_validate_node(state: AgentState) -> Dict[str, Any]:
     """Deterministic $0 gate: checks schema, step numbering, raw-syntax leaks, and NetworkX DAG."""
-    report = validate_decomposition_locally(state["current_decomposition"])
+    decomposition = VerifiedDecomposition.model_validate(state["current_decomposition"])
+    report = validate_decomposition_locally(decomposition.model_dump())
+    issues = [
+        ValidationIssue(
+            code=issue.rule,
+            message=issue.message,
+            step_number=issue.step_number,
+        )
+        for issue in report.issues
+    ]
+    outcome = ValidationOutcome(
+        source="local",
+        is_valid=report.is_valid,
+        failure_reason="" if report.is_valid else report.format_feedback(),
+        invalid_step_numbers=list(report.invalid_step_numbers),
+        errors=issues,
+    )
+    current = _validation_state(state)
     if report.is_valid:
         print(f"[Local Validator] ✅ Structural & NetworkX DAG checks passed ($0 tokens, {len(report.valid_step_numbers)} steps valid).")
         return {
-            "critic_status": "locally_valid",
+            "current_decomposition": decomposition.model_dump(),
             "validated_steps": report.valid_step_numbers,
-            "invalid_step_numbers": [],
-            "failure_reason": "",
+            "validation_state": current.transition(
+                ValidationStatus.VALIDATING,
+                outcome=outcome,
+            ).to_graph_value(),
         }
 
     print(
         f"[Local Validator] ⚠️ Caught {len(report.issues)} structural issue(s) on steps "
         f"{report.invalid_step_numbers} (skipping LLM Critic)."
     )
+    status = (
+        ValidationStatus.RETRY_EXHAUSTED
+        if current.retry_count >= current.retry_limit
+        else ValidationStatus.REJECTED
+    )
     return {
-        "critic_status": "locally_invalid",
+        "current_decomposition": decomposition.model_dump(),
         "validated_steps": report.valid_step_numbers,
-        "invalid_step_numbers": report.invalid_step_numbers,
-        "failure_reason": report.format_feedback(),
+        "validation_state": current.transition(status, outcome=outcome).to_graph_value(),
     }
 
 
@@ -174,7 +240,6 @@ def critic_agent_node(state: AgentState) -> Dict[str, Any]:
     """Semantic LLM Critic: runs ONLY after deterministic validation passes."""
     print("[Agent -> Critic Validator] Inspecting semantic work boundaries...")
 
-    # `cached_target_code` is automatically retained in state via LastValue channel
     target_code = state["cached_target_code"]
     prompt = f"""
     You are a strict Code Quality & Logic Critic. Review the proposed Atomic Decomposition against the actual source code.
@@ -199,57 +264,112 @@ def critic_agent_node(state: AgentState) -> Dict[str, Any]:
         response_model=CriticEvaluation,
         temperature=0.1,
         max_tokens=1536,
-        stage="critic_validation",
-        agent_name="critic_agent",
     )
 
+    eval_result = CriticEvaluation.model_validate(eval_result)
+    current = _validation_state(state)
+    invalid_steps = list(eval_result.invalid_step_numbers)
+    reason = eval_result.failure_reason
+    if eval_result.critic_status == "accepted" and invalid_steps:
+        outcome = ValidationOutcome(
+            source="critic",
+            is_valid=False,
+            failure_reason="Critic returned accepted with invalid_step_numbers.",
+            invalid_step_numbers=invalid_steps,
+            errors=[
+                ValidationIssue(
+                    code="CONTRADICTORY_CRITIC_RESULT",
+                    message=reason,
+                )
+            ],
+        )
+        failed = current.transition(ValidationStatus.FAILED, outcome=outcome)
+        return {"validation_state": failed.to_graph_value()}
+
     if eval_result.critic_status == "accepted":
-        all_nums = [s["step_number"] for s in state["current_decomposition"].get("atomic_steps", [])]
-        func_hash = cache_manager.calculate_hash(f"{state['function_name']}\n{target_code}")
-        persist_key = CacheKeyDimensions(
-            tenant_id="default",
-            artifact_type="verified_graph_decomposition",
-            content_hash=func_hash,
-            prompt_version="graph_v1",
-            schema_version="v1",
-        ).to_canonical_key()
-        cache_manager.put_artifact(persist_key, state["current_decomposition"])
+        outcome = ValidationOutcome(source="critic", is_valid=True)
+        approved = current.transition(ValidationStatus.APPROVED, outcome=outcome)
+        all_nums = [
+            s["step_number"]
+            for s in state["current_decomposition"].get("atomic_steps", [])
+        ]
+        persist_key = _decomposition_cache_key(state["function_name"], target_code)
+        if approved.status is ValidationStatus.APPROVED:
+            cache_manager.put_artifact(persist_key, state["current_decomposition"])
         print("  >>> [Verdict] ACCEPTED. Saved to persistent cache & moving to completion.")
         return {
-            "critic_status": "accepted",
             "validated_steps": all_nums,
-            "invalid_step_numbers": [],
-            "failure_reason": "",
+            "validation_state": approved.to_graph_value(),
         }
 
     print(
         f"  >>> [Verdict] {eval_result.critic_status.upper()} on steps "
-        f"{eval_result.invalid_step_numbers}: {eval_result.failure_reason}"
+        f"{invalid_steps}: {reason}"
     )
-    return {
-        "critic_status": eval_result.critic_status,
-        "invalid_step_numbers": eval_result.invalid_step_numbers,
-        "failure_reason": eval_result.failure_reason,
-    }
+    outcome = ValidationOutcome(
+        source="critic",
+        is_valid=False,
+        failure_reason=reason,
+        invalid_step_numbers=invalid_steps,
+        errors=[
+            ValidationIssue(
+                code="CRITIC_REJECTION",
+                message=reason,
+                step_number=number,
+            )
+            for number in invalid_steps
+        ],
+    )
+    if eval_result.critic_status == "unrecoverable":
+        status = ValidationStatus.FAILED
+    elif eval_result.critic_status == "repairable":
+        status = (
+            ValidationStatus.RETRY_EXHAUSTED
+            if current.retry_count >= current.retry_limit
+            else ValidationStatus.REJECTED
+        )
+    else:
+        outcome = ValidationOutcome(
+            source="critic",
+            is_valid=False,
+            failure_reason=f"Unexpected critic_status: {eval_result.critic_status}",
+            invalid_step_numbers=invalid_steps,
+            errors=[
+                ValidationIssue(
+                    code="INVALID_CRITIC_STATUS",
+                    message=reason,
+                )
+            ],
+        )
+        status = ValidationStatus.FAILED
+    return {"validation_state": current.transition(status, outcome=outcome).to_graph_value()}
 
 
 def targeted_repair_node(state: AgentState) -> Dict[str, Any]:
     """Aider-style delta repair: patches ONLY invalid steps and increments `retry_count`."""
-    next_retry = state["retry_count"] + 1
-    print(f"\n[Agent -> Targeted Repair] Retry {next_retry}/{state['retry_limit']}: patching steps {state['invalid_step_numbers']}...")
-
-    repaired = repair_invalid_work_units(
-        function_name=state["function_name"],
-        sliced_code=state["cached_target_code"],
-        decomposition=state["current_decomposition"],
-        invalid_step_numbers=state["invalid_step_numbers"],
-        failure_feedback=state["failure_reason"],
+    current = _validation_state(state)
+    retrying = current.transition(
+        ValidationStatus.RETRYING,
+        retry_count=current.retry_count + 1,
     )
+    print(
+        f"\n[Agent -> Targeted Repair] Retry {retrying.retry_count}/{retrying.retry_limit}: "
+        f"patching steps {retrying.invalid_step_numbers}..."
+    )
+    try:
+        repaired = repair_invalid_work_units(
+            function_name=state["function_name"],
+            sliced_code=state["cached_target_code"],
+            decomposition=state["current_decomposition"],
+            invalid_step_numbers=retrying.invalid_step_numbers,
+            failure_feedback=retrying.failure_reason,
+        )
+    except Exception as exc:
+        return failure_update(state, exc, validation_state=retrying)
 
-    # Partial update: `cached_target_code` is omitted and stays preserved in state
     return {
         "current_decomposition": repaired,
-        "retry_count": next_retry,
+        "validation_state": retrying.to_graph_value(),
     }
 
 
@@ -257,24 +377,36 @@ def targeted_repair_node(state: AgentState) -> Dict[str, Any]:
 # 4. CONDITIONAL ROUTERS (Returning Node Names or END)
 # ==========================================
 def deterministic_router(state: AgentState) -> str:
-    if state["critic_status"] == "locally_valid":
+    status = _validation_state(state).status
+    if status is ValidationStatus.VALIDATING:
         return "critic"
-    if state["retry_count"] >= state["retry_limit"]:
-        print(f"[Orchestrator] ❌ Retry limit ({state['retry_limit']}) reached after local validation failure.")
-        return END
-    return "targeted_repair"
+    if status is ValidationStatus.REJECTED:
+        return "targeted_repair"
+    return END
 
 
 def critic_router(state: AgentState) -> str:
-    if state["critic_status"] == "accepted":
-        return END
-    if state["critic_status"] == "unrecoverable":
-        print("[Orchestrator] ❌ Critic marked decomposition unrecoverable.")
-        return END
-    if state["retry_count"] >= state["retry_limit"]:
-        print(f"[Orchestrator] ❌ Retry limit ({state['retry_limit']}) reached after Critic rejection.")
-        return END
-    return "targeted_repair"
+    return (
+        "targeted_repair"
+        if _validation_state(state).status is ValidationStatus.REJECTED
+        else END
+    )
+
+
+def generated_router(state: AgentState) -> str:
+    return (
+        "validate"
+        if _validation_state(state).status is ValidationStatus.VALIDATING
+        else END
+    )
+
+
+def repair_router(state: AgentState) -> str:
+    return (
+        "validate"
+        if _validation_state(state).status is ValidationStatus.RETRYING
+        else END
+    )
 
 
 # ==========================================
@@ -283,14 +415,17 @@ def critic_router(state: AgentState) -> str:
 def build_orchestration_graph():
     graph = StateGraph(AgentState)
 
-    graph.add_node("generate", decomposer_agent_node)
-    graph.add_node("deterministic_validate", deterministic_validate_node)
-    graph.add_node("critic", critic_agent_node)
-    graph.add_node("targeted_repair", targeted_repair_node)
+    graph.add_node("generate", _failure_boundary(decomposer_agent_node))
+    graph.add_node("deterministic_validate", _failure_boundary(deterministic_validate_node))
+    graph.add_node("critic", _failure_boundary(critic_agent_node))
+    graph.add_node("targeted_repair", _failure_boundary(targeted_repair_node))
 
-    # Generate once -> deterministic validation -> conditional routing
     graph.add_edge(START, "generate")
-    graph.add_edge("generate", "deterministic_validate")
+    graph.add_conditional_edges(
+        "generate",
+        generated_router,
+        {"validate": "deterministic_validate", END: END},
+    )
 
     graph.add_conditional_edges(
         "deterministic_validate",
@@ -311,8 +446,11 @@ def build_orchestration_graph():
         },
     )
 
-    # Deliberately omits targeted_repair -> generate so initial generator never re-runs
-    graph.add_edge("targeted_repair", "deterministic_validate")
+    graph.add_conditional_edges(
+        "targeted_repair",
+        repair_router,
+        {"validate": "deterministic_validate", END: END},
+    )
 
     return graph.compile()
 
@@ -349,33 +487,34 @@ if __name__ == "__main__":
             f"to {len(sliced_code)} chars (with helper signatures)."
         )
 
-        initial_state: AgentState = {
-            "filename": target_file,
-            "raw_code": sliced_code,
-            "cached_target_code": sliced_code,
-            "function_name": target_func,
-            "current_decomposition": {},
-            "validated_steps": [],
-            "invalid_step_numbers": [],
-            "critic_status": "init",
-            "failure_reason": "",
-            "retry_count": 0,
-            "retry_limit": 2,
-        }
+        initial_state = make_initial_agent_state(
+            filename=target_file,
+            raw_code=sliced_code,
+            function_name=target_func,
+            retry_limit=2,
+        )
 
         final_state = app.invoke(initial_state)
+        validation = ValidationState.model_validate(final_state["validation_state"])
 
         print("\n==================================================")
-        print(f"🎯 AGENTIC OPTIMIZATION COMPLETED (Status: {final_state['critic_status'].upper()})")
-        print(f"Repair Retries Used: {final_state['retry_count']}/{final_state['retry_limit']}")
+        print(f"🎯 AGENTIC OPTIMIZATION COMPLETED (Status: {validation.status.value})")
+        print(f"Repair Retries Used: {validation.retry_count}/{validation.retry_limit}")
         print(f"Validated Steps: {len(final_state['validated_steps'])}")
         print("==================================================")
 
-        final_steps = final_state["current_decomposition"].get("atomic_steps", [])
-        for step in final_steps:
-            print(f"\nStep {step['step_number']}: {step['title']}")
-            print(f"  Category: {step['category']}")
-            print(f"  Impacts Steps: {step['affects_steps']}")
-            print(f"  Explanation: {step['clear_explanation']}")
+        if validation.status is ValidationStatus.APPROVED:
+            final_steps = final_state["current_decomposition"].get("atomic_steps", [])
+            for step in final_steps:
+                print(f"\nStep {step['step_number']}: {step['title']}")
+                print(f"  Category: {step['category']}")
+                print(f"  Impacts Steps: {step['affects_steps']}")
+                print(f"  Explanation: {step['clear_explanation']}")
+        else:
+            print(f"Failure: {validation.failure_reason}")
+            print(f"Invalid steps: {validation.invalid_step_numbers}")
+            if validation.outcome is not None:
+                for issue in validation.outcome.errors:
+                    print(f"  [{issue.code}] {issue.message}")
     else:
         print(f"Could not find {target_file} in the repository.")
