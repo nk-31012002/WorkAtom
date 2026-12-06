@@ -3,7 +3,15 @@ import os
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
-from tree_sitter_language_pack import get_parser
+try:
+    from tree_sitter_language_pack import get_parser
+except ImportError:
+    from tree_sitter import Parser
+    from tree_sitter_language_pack import get_language
+
+    def get_parser(lang_name: str):
+        return Parser(get_language(lang_name))
+
 from repo_map_engine import EXT_TO_LANG
 from token_budget import budget_manager
 

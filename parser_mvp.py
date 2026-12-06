@@ -7,7 +7,15 @@ import re
 import threading
 from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
-from tree_sitter_language_pack import get_parser
+
+try:
+    from tree_sitter_language_pack import get_parser
+except ImportError:
+    from tree_sitter import Parser
+    from tree_sitter_language_pack import get_language
+
+    def get_parser(lang_name: str):
+        return Parser(get_language(lang_name))
 
 from cache_manager import CacheKeyDimensions, cache_manager
 from code_chunker import chunk_code, count_tokens

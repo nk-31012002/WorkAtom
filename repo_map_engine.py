@@ -10,8 +10,14 @@ from typing import Dict, List, Optional, Set, Tuple
 import diskcache
 import networkx as nx
 from grep_ast import TreeContext
-from tree_sitter import Query, QueryCursor
-from tree_sitter_language_pack import get_language, get_parser
+from tree_sitter import Parser, Query, QueryCursor
+from tree_sitter_language_pack import get_language
+
+try:
+    from tree_sitter_language_pack import get_parser
+except ImportError:
+    def get_parser(lang_name: str):
+        return Parser(get_language(lang_name))
 
 
 @dataclass(frozen=True)
