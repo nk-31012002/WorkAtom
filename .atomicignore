@@ -1,0 +1,19 @@
+# WorkAtom default repository ignore rules (Git-wildmatch syntax)
+# Supports negation (!pattern) and directory-scoped rules.
+
+# Generated clients & type stubs
+*.gen.ts
+*.gen.js
+*.generated.*
+*.pb.py
+*.pb2.py
+
+# Minified & bundled assets
+*.min.js
+*.bundle.js
+*.chunk.js
+
+# Local caches & dumps
+.workatom.*/
+repomix-output.xml
+WorkAtom-doc.xml
