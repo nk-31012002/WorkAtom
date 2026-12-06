@@ -10,14 +10,7 @@ from typing import Dict, List, Optional, Set, Tuple
 import diskcache
 import networkx as nx
 from grep_ast import TreeContext
-from tree_sitter import Parser, Query, QueryCursor
-from tree_sitter_language_pack import get_language
-
-try:
-    from tree_sitter_language_pack import get_parser
-except ImportError:
-    def get_parser(lang_name: str):
-        return Parser(get_language(lang_name))
+from symbol_extractor import EXT_TO_LANG, analyze_file_symbols
 
 
 @dataclass(frozen=True)
@@ -131,48 +124,12 @@ class RepoMapEngine:
         if cached and cached.get("mtime") == mtime:
             return cached["tags"]
 
-        ext = os.path.splitext(rel_fname)[1].lower()
-        lang_name = EXT_TO_LANG.get(ext)
-        if not lang_name or lang_name not in LANGUAGE_QUERIES:
-            return []
-
-        parser = get_parser(lang_name)
-        language = get_language(lang_name)
-        tree = parser.parse(code.encode("utf-8"))
-
-        query = Query(language, LANGUAGE_QUERIES[lang_name])
-        cursor = QueryCursor(query)
-        captures_by_name = cursor.captures(tree.root_node)
-
+        analysis = analyze_file_symbols(rel_fname, code)
         tags: List[Tag] = []
-        for capture_name, nodes in captures_by_name.items():
-            if "definition." in capture_name:
-                kind = "def"
-            elif "reference." in capture_name:
-                kind = "ref"
-            else:
-                continue
-
-            for node in nodes:
-                ident = node.text.decode("utf-8") if node.text else ""
-                if ident:
-                    tags.append(
-                        Tag(
-                            rel_fname=rel_fname,
-                            abs_fname=abs_fname,
-                            line=node.start_point[0],
-                            name=ident,
-                            kind=kind,
-                        )
-                    )
-
-        # Fallback: if definitions exist but no references were captured, tokenize identifiers
-        has_defs = any(t.kind == "def" for t in tags)
-        has_refs = any(t.kind == "ref" for t in tags)
-        if has_defs and not has_refs:
-            for line_idx, line_str in enumerate(code.splitlines()):
-                for ident in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", line_str):
-                    tags.append(Tag(rel_fname, abs_fname, line_idx, ident, "ref"))
+        for decl in analysis.declarations:
+            tags.append(Tag(rel_fname, abs_fname, decl.start_line, decl.name, "def"))
+        for ref in analysis.references:
+            tags.append(Tag(rel_fname, abs_fname, ref.line, ref.name, "ref"))
 
         self.cache[abs_fname] = {"mtime": mtime, "tags": tags}
         return tags
@@ -364,14 +321,9 @@ class RepoMapEngine:
                 if t.kind == "def":
                     symbol_to_def_files[t.name].add(rel_fname)
 
-        for rel_fname, tags in all_tags_by_file.items():
-            deps: Set[str] = set()
-            for t in tags:
-                if t.kind == "ref":
-                    for def_file in symbol_to_def_files.get(t.name, set()):
-                        if def_file != rel_fname:
-                            deps.add(def_file)
-            dependencies_by_file[rel_fname] = sorted(deps)
+        from static_analyzer import StaticAnalyzer
+        static_repo = StaticAnalyzer(self.root_dir).analyze_repository(codebase)
+        dependencies_by_file = static_repo.dependencies_by_file
 
         ranked_tags = self.rank_tags(all_tags_by_file, active_files, mentioned_idents)
         num_tags = len(ranked_tags)

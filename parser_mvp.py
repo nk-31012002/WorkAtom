@@ -138,6 +138,15 @@ def extract_function_source(
     Uses Tree-sitter (with error-recovered partial ASTs and Python AST fallback) to extract ONLY
     the requested symbol across .py, .js, .jsx, .ts, and .tsx files, plus helper signatures.
     """
+    from static_analyzer import StaticAnalyzer
+
+    shared_slice = StaticAnalyzer(os.getcwd()).extract_symbol_slice(
+        rel_path=filename,
+        raw_code=raw_code,
+        symbol_name=function_name,
+    )
+    if shared_slice:
+        return shared_slice
     ext = os.path.splitext(filename)[1].lower() or ".py"
     lang_name = EXT_TO_LANG.get(ext, "python")
     sliced = None

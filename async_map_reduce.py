@@ -80,11 +80,16 @@ async def build_architecture_from_repomap(
         if isinstance(art, dict) and art.get("core_purpose"):
             cached_summaries[act.path] = art["core_purpose"]
 
-    # 1. Build weighted NetworkX dependency graph & PageRank scores ($0 tokens)
-    graph_bundle = build_dependency_graphs(
-        codebase=codebase,
-        dependencies_by_file=map_bundle["dependencies_by_file"],
-        exported_symbols=map_bundle["exported_symbols"],
+    # 1. Reuse StaticAnalyzer's pre-computed NetworkX dependency graph & PageRank bundle ($0 tokens)
+    static_repo = map_bundle.get("static_analysis")
+    graph_bundle = (
+        static_repo.graph_bundle
+        if static_repo is not None
+        else build_dependency_graphs(
+            codebase=codebase,
+            dependencies_by_file=map_bundle["dependencies_by_file"],
+            exported_symbols=map_bundle["exported_symbols"],
+        )
     )
 
     # 2. Cluster files into hierarchical module communities ($0 tokens)
