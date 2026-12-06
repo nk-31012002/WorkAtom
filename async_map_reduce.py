@@ -5,9 +5,10 @@ import time
 from typing import List, Dict, Any
 from pydantic import BaseModel, Field
 from cache_manager import cache_manager
-from code_chunker import chunk_code
+from dependency_graph import build_dependency_graphs
+from hierarchical_reducer import reduce_hierarchy_to_overview
 from incremental_indexer import IncrementalIndexer
-from llm_gateway import gateway
+from module_clusterer import cluster_repository_modules
 from repo_crawler import RepositoryCrawler
 from repo_map_engine import RepoMapEngine
 from token_budget import budget_manager
@@ -79,56 +80,42 @@ async def build_architecture_from_repomap(
         if isinstance(art, dict) and art.get("core_purpose"):
             cached_summaries[act.path] = art["core_purpose"]
 
-    # Prioritize the top 15 files ranked highest in the PageRank RepoMap instead of alphabetical order
-    ranked_files = [
-        line[:-1]
-        for line in map_bundle["repo_map_text"].splitlines()
-        if line.endswith(":") and line[:-1] in codebase
-    ]
-    for fname in codebase.keys():
-        if fname not in ranked_files:
-            ranked_files.append(fname)
-    top_files = ranked_files[:15]
-    structural_manifest = "\n".join(
-        f"- {fname} | Symbols: {map_bundle['exported_symbols'].get(fname, [])} "
-        f"| Dependencies: {map_bundle['dependencies_by_file'].get(fname, [])}"
-        for fname in top_files
+    # 1. Build weighted NetworkX dependency graph & PageRank scores ($0 tokens)
+    graph_bundle = build_dependency_graphs(
+        codebase=codebase,
+        dependencies_by_file=map_bundle["dependencies_by_file"],
+        exported_symbols=map_bundle["exported_symbols"],
     )
 
-    prompt = f"""
-    You are the Lead Systems Architect. Analyze this PageRank-ordered, AST-elided repository map
-    and structural dependency manifest. Produce a unified global architecture summary and a
-    one-sentence core purpose for each listed module.
-
-    Dependency Manifest:
-    {structural_manifest}
-
-    Ranked Structural Repository Map:
-    ```text
-    {chunk_code(map_bundle['repo_map_text'], filename='repo_map.txt', max_chunk_tokens=max_map_tokens)[0].content if map_bundle['repo_map_text'].strip() else ''}
-    ```
-    """
-
-    architecture_map = await gateway.complete_async(
-        messages=[{"role": "user", "content": prompt}],
-        response_model=SystemArchitectureMap,
-        temperature=0.2,
-        max_tokens=3072,
-        prefer_non_reasoning=True,
+    # 2. Cluster files into hierarchical module communities ($0 tokens)
+    hierarchy_levels = cluster_repository_modules(graph_bundle, max_leaf_files=12)
+    root_clusters = hierarchy_levels.get(0, [])
+    print(
+        f"[Module Clusterer] 🧩 Grouped {len(codebase)} files into "
+        f"{len(root_clusters)} top-level module(s) across {len(hierarchy_levels)} hierarchy level(s)."
     )
 
-    # Guarantee deterministic AST symbols & dependencies on every FileSummary, reusing cached purposes
-    by_name = {m.filename: m for m in architecture_map.module_index}
+    # 3. Bottom-up token-budgeted hierarchical Map-Reduce (Function -> File -> Module -> Repository)
+    system_overview = await reduce_hierarchy_to_overview(
+        levels=hierarchy_levels,
+        graph_bundle=graph_bundle,
+        cached_file_purposes=cached_summaries,
+        file_hashes=inc_plan.file_hashes,
+    )
+    map_bundle["module_clusters"] = root_clusters
+
+    # 4. Python deterministically assembles the final module index (never regenerated via LLM)
+    cluster_label_by_file: Dict[str, str] = {}
+    for comm in root_clusters:
+        for f in comm.member_files:
+            cluster_label_by_file[f] = comm.label
+
     final_modules: List[FileSummary] = []
     resolved_purpose_by_file: Dict[str, str] = {}
 
     for fname in codebase.keys():
-        existing = by_name.get(fname)
-        purpose = (
-            existing.core_purpose
-            if existing
-            else cached_summaries.get(fname, "Module indexed via AST structural map.")
-        )
+        mod_label = cluster_label_by_file.get(fname, "Core")
+        purpose = cached_summaries.get(fname, f"[{mod_label}] Module indexed via AST dependency graph.")
         resolved_purpose_by_file[fname] = purpose
         final_modules.append(
             FileSummary(
@@ -138,6 +125,12 @@ async def build_architecture_from_repomap(
                 core_purpose=purpose,
             )
         )
+
+    architecture_map = SystemArchitectureMap(
+        total_files_processed=len(codebase),
+        system_overview=system_overview,
+        module_index=final_modules,
+    )
 
     # Persist newly computed file entries in SQLite WAL & clean up deleted/renamed tags
     computed_artifacts = {

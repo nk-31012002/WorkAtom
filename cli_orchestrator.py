@@ -49,11 +49,21 @@ async def run_pipeline():
         target_path, live_codebase, max_map_tokens=args.map_tokens
     )
 
+
     print("\n==================================================================")
     print("🌐 GLOBAL SYSTEM ARCHITECTURE SUMMARY")
     print("==================================================================")
     print(global_architecture.system_overview)
+
+    # Display discovered hierarchical module communities
+    clusters = map_bundle.get("module_clusters", [])
+    if clusters:
+        print("\n🧩 HIERARCHICAL MODULE CLUSTERS:")
+        for comm in clusters:
+            print(f"  • [{comm.label}] ({len(comm.member_files)} files): {comm.summary}")
+
     print("\n📂 DISCOVERED FILE DIRECTORY:")
+
 
     for i, module in enumerate(global_architecture.module_index, 1):
         deps = ", ".join(module.dependencies) if module.dependencies else "None"
