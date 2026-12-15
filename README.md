@@ -109,3 +109,9 @@ WorkAtom/
 ├── target_code.py            # Sample target module
 └── requirements.txt          # Dependencies
 ```
+
+---
+
+## License
+
+Copyright (c) 2026 Nagendra Kumar. All rights reserved.
