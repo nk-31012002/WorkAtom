@@ -34,7 +34,7 @@ SECRET_CONTENT_PATTERNS = [
     re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b"),             # Slack token
     re.compile(r"(?:postgres|postgresql|mysql|mongodb(?:\+srv)?|redis)://[^:\s]+:[^@\s]+@"),
     re.compile(
-        r"""(?i)\b(?:api_?key|secret|password|passwd|access_?token|auth_?token)\b\s*[:=]\s*["'][^"'\s]{12,}["']"""
+        r"""(?i)(?:[a-z0-9_]*?(?:api_?key|secret|password|passwd|access_?token|auth_?token))["']?\s*[:=]\s*["'][^"'\s]{8,}["']"""
     ),
 ]
 

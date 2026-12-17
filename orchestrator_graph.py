@@ -109,7 +109,7 @@ def _decomposition_cache_key(function_name: str, target_code: str) -> str:
         artifact_type="verified_graph_decomposition",
         content_hash=func_hash,
         prompt_version="graph_v1",
-        schema_version="v1",
+        schema_version="v2",
     ).to_canonical_key()
 
 

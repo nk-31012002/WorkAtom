@@ -26,8 +26,7 @@ from token_budget import budget_manager
 from validation_state import ValidationState, ValidationStatus
 
 DECOMPOSITION_PROMPT_VERSION = "v1.1"
-DECOMPOSITION_SCHEMA_VERSION = "v1.0"
-
+DECOMPOSITION_SCHEMA_VERSION = "v2.0"
 
 # 1. Define the Strict Atomic Output Schema
 class AtomicWorkUnit(BaseModel):
