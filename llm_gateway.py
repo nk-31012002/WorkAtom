@@ -151,7 +151,7 @@ class LLMGateway:
         schema_failures = 0
         last_err: Optional[BaseException] = None
 
-        async with self.limiter._get_semaphore():
+        async with client.client, self.limiter._get_semaphore():
             for attempt in range(max_attempts):
                 attempt_num = attempt + 1
                 is_retry = attempt_num > 1
@@ -326,23 +326,24 @@ class LLMGateway:
         )
         try:
             asyncio.get_running_loop()
-            result_box: List[Any] = []
-            err_box: List[BaseException] = []
-
-            def _runner():
-                try:
-                    result_box.append(asyncio.run(coro))
-                except BaseException as exc:
-                    err_box.append(exc)
-
-            t = threading.Thread(target=_runner)
-            t.start()
-            t.join()
-            if err_box:
-                raise err_box[0]
-            return result_box[0]
         except RuntimeError:
             return asyncio.run(coro)
+
+        result_box: List[Any] = []
+        err_box: List[BaseException] = []
+
+        def _runner():
+            try:
+                result_box.append(asyncio.run(coro))
+            except BaseException as exc:
+                err_box.append(exc)
+
+        t = threading.Thread(target=_runner)
+        t.start()
+        t.join()
+        if err_box:
+            raise err_box[0]
+        return result_box[0]
 
 
 # Global singleton shared by all modules

@@ -84,7 +84,7 @@ def make_initial_agent_state(
     filename: str,
     raw_code: str,
     function_name: str,
-    retry_limit: int = 2,
+    retry_limit: int = 3,
 ) -> AgentState:
     validation = ValidationState(retry_limit=retry_limit)
     return {
@@ -153,9 +153,20 @@ def decomposer_agent_node(state: AgentState) -> Dict[str, Any]:
             .transition(ValidationStatus.VALIDATING)
             .to_graph_value(),
         }
+    prompt_template = f"""
+    You are an expert Systems Architect. Decompose the function '{state['function_name']}' (Chunk 99/99, lines 9999-9999) into sequential 'Atomic Work Units'.
+    Keep steps sequential starting at step_number 1 for this snippet.
+    For each step, analyze which future steps in this snippet will be affected if this step changes (affects_steps).
+    Strip out raw code syntax from explanations and write plain operational business logic.
+
+    Target Source Code:
+    ```
+    {{code}}
+    ```
+    """
     safe_code_budget = budget_manager.compute_available_code_budget(
         system_prompt="You are an expert Systems Architect.",
-        instruction_overhead="",
+        instruction_overhead=prompt_template,
         response_model=VerifiedDecomposition,
         reserved_output_tokens=3072,
         tpm_ceiling=TPM_LIMIT,
@@ -533,7 +544,7 @@ if __name__ == "__main__":
             filename=target_file,
             raw_code=sliced_code,
             function_name=target_func,
-            retry_limit=2,
+            retry_limit=3,
         )
 
         final_state = app.invoke(initial_state)

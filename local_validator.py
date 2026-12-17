@@ -31,7 +31,7 @@ class LocalValidationReport:
 
 # Raw code syntax patterns that violate plain operational business-logic rules
 _RAW_SYNTAX_PATTERNS = [
-    re.compile(r"\b(def |class |import |elif |try:|except |lambda )\b"),
+    re.compile(r"\bdef \w+\(|\bclass \w+[(:]|^\s*(?:from \w+ )?import \w+[._]\w+|\btry:|\bexcept \w*(?:Error|Exception)\b|\blambda \w*:"),
     re.compile(r"[\[\]\{\}];?"),
     re.compile(r"==|!=|<=|>="),
 ]

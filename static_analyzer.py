@@ -134,15 +134,6 @@ class StaticAnalyzer:
                 elif imp.module and imp.relative_level == 0 and not imp.module.startswith("."):
                     ext_pkgs.add(imp.module.split(".")[0].split("/")[0])
 
-            # Secondary: if a file has no explicit imports (e.g., same-package script), match unique symbol refs
-            if not resolved_deps:
-                for ref in analysis.references:
-                    definers = symbol_to_def_files.get(ref.name, set())
-                    if len(definers) == 1:
-                        only_def = next(iter(definers))
-                        if only_def != rel_path:
-                            resolved_deps.add(only_def)
-
             dependencies_by_file[rel_path] = sorted(resolved_deps)
             external_imports_by_file[rel_path] = sorted(ext_pkgs)
 
