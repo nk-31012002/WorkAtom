@@ -384,24 +384,33 @@ def get_atomic_breakdown(
 
 
 def generate_mermaid_chart(result: CodeDecomposition):
-    print("\n[Visualizer] Generating Mermaid.js Dependency Flowchart...\n")
-    print("```mermaid")
-    print("graph TD")
-    print("  %% Style Definitions")
-    print("  classDef val fill:#f9f,stroke:#333,stroke-width:2px;")
-    print("  classDef state fill:#bbf,stroke:#333,stroke-width:2px;")
-    print("  classDef side fill:#fbb,stroke:#333,stroke-width:2px;")
+    import networkx as nx
 
-    for step in result.atomic_steps:
-        style_class = "state"
-        if "Validation" in step.category:
-            style_class = "val"
-        elif "Side Effect" in step.category:
-            style_class = "side"
+    def _print_mermaid(edges: List[tuple[int, int]], title: str):
+        print(f"\n[Visualizer] {title}\n")
+        print("```mermaid")
+        print("graph TD")
+        print("  %% Style Definitions")
+        print("  classDef val fill:#f9f,stroke:#333,stroke-width:2px;")
+        print("  classDef state fill:#bbf,stroke:#333,stroke-width:2px;")
+        print("  classDef side fill:#fbb,stroke:#333,stroke-width:2px;")
 
-        print(f'  Step{step.step_number}["Step {step.step_number}: {step.title}"]')
-        print(f"  class Step{step.step_number} {style_class};")
+        for step in result.atomic_steps:
+            style_class = "state"
+            if "Validation" in step.category:
+                style_class = "val"
+            elif "Side Effect" in step.category:
+                style_class = "side"
 
+            print(f'  Step{step.step_number}["Step {step.step_number}: {step.title}"]')
+            print(f"  class Step{step.step_number} {style_class};")
+
+        for src, dst in edges:
+            print(f"  Step{src} --> Step{dst}")
+
+        print("```\n")
+
+    # Build full directed graph from raw affects_steps
     g = nx.DiGraph()
     for step in result.atomic_steps:
         g.add_node(step.step_number)
@@ -410,18 +419,14 @@ def generate_mermaid_chart(result: CodeDecomposition):
             if g.has_node(affected):
                 g.add_edge(step.step_number, affected)
 
-    # Remove redundant shortcut edges (e.g. 1->3 when 1->2->3 already exists)
-    if nx.is_directed_acyclic_graph(g):
-        g = nx.transitive_reduction(g)
+    full_edges = sorted(g.edges())
+    reduced_edges = sorted(nx.transitive_reduction(g).edges()) if nx.is_directed_acyclic_graph(g) else full_edges
 
-    for src, dst in sorted(g.edges()):
-        print(f"  Step{src} --> Step{dst}")
+    # 1. Clean execution flow (transitive reduction)
+    _print_mermaid(reduced_edges, "Generating Mermaid.js Control Flow Flowchart (Reduced)...")
 
-    print("```\n")
-    print("Impact Analysis (if a step changes, downstream steps affected):")
-    for step in result.atomic_steps:
-        downstream = ", ".join(f"Step {n}" for n in step.affects_steps) if step.affects_steps else "None"
-        print(f"  - Step {step.step_number} ({step.title}) -> {downstream}")
+    # 2. Full downstream impact analysis
+    _print_mermaid(full_edges, "Generating Mermaid.js Impact Analysis Graph (Full Dependencies)...")
 
 
 def generate_verified_mermaid_chart(
