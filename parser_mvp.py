@@ -5,6 +5,7 @@ import hashlib
 import os
 import re
 import threading
+import networkx as nx
 from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
 from config import TPM_LIMIT
@@ -25,7 +26,7 @@ from repo_map_engine import EXT_TO_LANG, Tag
 from token_budget import budget_manager
 from validation_state import ValidationState, ValidationStatus
 
-DECOMPOSITION_PROMPT_VERSION = "v1.1"
+DECOMPOSITION_PROMPT_VERSION = "v1.2"
 DECOMPOSITION_SCHEMA_VERSION = "v2.0"
 
 # 1. Define the Strict Atomic Output Schema
@@ -303,7 +304,7 @@ def get_atomic_breakdown(
             1. Strip away all raw variable names, code syntax (like loops, arrays, dicts) in the explanations.
             2. Translate technical jargon into plain, operational business logic.
             3. Keep steps completely distinct and sequential starting at step_number 1 for this snippet.
-            4. For each step, analyze which *future* step numbers in this snippet will be impacted or affected if this step's logic changes, and put them in 'affects_steps'.
+            4. For each step, list ONLY the step number(s) that execute immediately next in control flow in 'affects_steps'. Leave 'affects_steps' empty [] for steps that raise an exception or return.
 
             Target Function Name: {function_name}{chunk_note}
             Raw Code:
@@ -401,11 +402,26 @@ def generate_mermaid_chart(result: CodeDecomposition):
         print(f'  Step{step.step_number}["Step {step.step_number}: {step.title}"]')
         print(f"  class Step{step.step_number} {style_class};")
 
+    g = nx.DiGraph()
+    for step in result.atomic_steps:
+        g.add_node(step.step_number)
     for step in result.atomic_steps:
         for affected in step.affects_steps:
-            print(f"  Step{step.step_number} --> Step{affected}")
+            if g.has_node(affected):
+                g.add_edge(step.step_number, affected)
+
+    # Remove redundant shortcut edges (e.g. 1->3 when 1->2->3 already exists)
+    if nx.is_directed_acyclic_graph(g):
+        g = nx.transitive_reduction(g)
+
+    for src, dst in sorted(g.edges()):
+        print(f"  Step{src} --> Step{dst}")
 
     print("```\n")
+    print("Impact Analysis (if a step changes, downstream steps affected):")
+    for step in result.atomic_steps:
+        downstream = ", ".join(f"Step {n}" for n in step.affects_steps) if step.affects_steps else "None"
+        print(f"  - Step {step.step_number} ({step.title}) -> {downstream}")
 
 
 def generate_verified_mermaid_chart(

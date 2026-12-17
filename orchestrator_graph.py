@@ -108,7 +108,7 @@ def _decomposition_cache_key(function_name: str, target_code: str) -> str:
         tenant_id="default",
         artifact_type="verified_graph_decomposition",
         content_hash=func_hash,
-        prompt_version="graph_v1",
+        prompt_version="graph_v2",
         schema_version="v2",
     ).to_canonical_key()
 
@@ -156,7 +156,7 @@ def decomposer_agent_node(state: AgentState) -> Dict[str, Any]:
     prompt_template = f"""
     You are an expert Systems Architect. Decompose the function '{state['function_name']}' (Chunk 99/99, lines 9999-9999) into sequential 'Atomic Work Units'.
     Keep steps sequential starting at step_number 1 for this snippet.
-    For each step, analyze which future steps in this snippet will be affected if this step changes (affects_steps).
+    For each step, list ONLY the step number(s) that execute immediately next in control flow in affects_steps. Leave affects_steps empty [] for steps that raise an exception or return.
     Strip out raw code syntax from explanations and write plain operational business logic.
 
     Target Source Code:
