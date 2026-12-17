@@ -12,7 +12,7 @@ from code_chunker import chunk_code
 from failure_handler import failure_update
 from llm_gateway import gateway
 from local_validator import validate_decomposition_locally
-from parser_mvp import extract_function_source
+from parser_mvp import extract_function_source, strip_python_docstring
 from repo_crawler import RepositoryCrawler
 from repo_map_engine import RepoMapEngine
 from targeted_repair import repair_invalid_work_units
@@ -171,7 +171,10 @@ def decomposer_agent_node(state: AgentState) -> Dict[str, Any]:
         reserved_output_tokens=3072,
         tpm_ceiling=TPM_LIMIT,
     )
-    chunks = chunk_code(target_code, filename=filename, max_chunk_tokens=safe_code_budget)
+    code_for_chunking = (
+        strip_python_docstring(target_code) if filename.endswith(".py") else target_code
+    )
+    chunks = chunk_code(code_for_chunking, filename=filename, max_chunk_tokens=safe_code_budget)
     if len(chunks) > 1:
         print(
             f"  🧩 [Code Chunker] Processing all {len(chunks)} semantic chunks "
@@ -210,7 +213,14 @@ def decomposer_agent_node(state: AgentState) -> Dict[str, Any]:
     purposes: List[str] = []
     step_offset = 0
     for ch, part in zip(chunks, parts):
+        if not part.atomic_steps:
+            continue
         purposes.append(part.high_level_purpose)
+        chunk_first_step = step_offset + 1
+        if merged_steps:
+            prev_last = merged_steps[-1]
+            if chunk_first_step not in prev_last.affects_steps:
+                prev_last.affects_steps = sorted(set(prev_last.affects_steps + [chunk_first_step]))
         for s in part.atomic_steps:
             merged_steps.append(
                 AtomicWorkUnit(

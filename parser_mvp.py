@@ -54,6 +54,35 @@ class CodeDecomposition(BaseModel):
 _AST_TREE_CACHE: Dict[tuple[str, str], object] = {}
 
 
+def strip_python_docstring(code: str) -> str:
+    """Remove the leading docstring from a sliced Python function/method without breaking indentation."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return code
+
+    if not tree.body or not isinstance(tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return code
+
+    body = tree.body[0].body
+    if (
+        body
+        and isinstance(body[0], ast.Expr)
+        and isinstance(body[0].value, ast.Constant)
+        and isinstance(body[0].value.value, str)
+    ):
+        doc_node = body[0]
+        lines = code.splitlines()
+        # ast line numbers are 1-based and inclusive
+        start_idx = doc_node.lineno - 1
+        end_idx = (doc_node.end_lineno or doc_node.lineno)
+        # Replace docstring lines with blank lines? No—dropping them cuts chunk count.
+        cleaned = lines[:start_idx] + lines[end_idx:]
+        return "\n".join(cleaned)
+
+    return code
+
+
 def _get_parsed_tree(lang_name: str, source_bytes: bytes):
     """Caches parsed Tree-sitter syntax trees per (language, deterministic SHA-256) for fast slicing."""
     digest = hashlib.sha256(source_bytes).hexdigest()
@@ -246,7 +275,10 @@ def get_atomic_breakdown(
         reserved_output_tokens=3072,
         tpm_ceiling=TPM_LIMIT,
     )
-    chunks = chunk_code(function_source, filename=filename, max_chunk_tokens=dynamic_budget)
+    code_for_chunking = (
+        strip_python_docstring(function_source) if filename.endswith(".py") else function_source
+    )
+    chunks = chunk_code(code_for_chunking, filename=filename, max_chunk_tokens=dynamic_budget)
     if len(chunks) > 1:
         print(
             f"  🧩 [Code Chunker] Split '{function_name}' (~{count_tokens(function_source)} tokens) "
@@ -317,7 +349,14 @@ def get_atomic_breakdown(
     step_offset = 0
 
     for ch, part in zip(chunks, parts):
+        if not part.atomic_steps:
+            continue
         purposes.append(part.high_level_purpose)
+        chunk_first_step = step_offset + 1
+        if merged_steps:
+            prev_last = merged_steps[-1]
+            if chunk_first_step not in prev_last.affects_steps:
+                prev_last.affects_steps = sorted(set(prev_last.affects_steps + [chunk_first_step]))
         for s in part.atomic_steps:
             merged_steps.append(
                 AtomicWorkUnit(
