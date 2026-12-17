@@ -335,6 +335,14 @@ class TokenAwareRateLimiter:
                 )
         return None
 
+    def _ensure_request_can_fit(self, est_tokens: int) -> None:
+        max_tpm = max((d.tpm_limit for d in self.deployments), default=0)
+        if est_tokens > max_tpm:
+            raise ValueError(
+                f"Request estimated at {est_tokens:,} tokens exceeds maximum deployment "
+                f"TPM limit ({max_tpm:,}). Split the input or raise WORKATOM_TPM_LIMIT."
+            )
+
     async def acquire_async(
         self,
         est_tokens: int,
@@ -345,6 +353,7 @@ class TokenAwareRateLimiter:
         Async scheduler: loops with adaptive minute-boundary + jittered exponential backoff
         until a deployment has sufficient TPM + RPM capacity.
         """
+        self._ensure_request_can_fit(est_tokens)
         backoff_attempt = 0
         while True:
             ticket = self.try_acquire(
@@ -374,6 +383,7 @@ class TokenAwareRateLimiter:
         prefer_non_reasoning: bool = False,
     ) -> ReservationTicket:
         """Sync counterpart for sequential callers."""
+        self._ensure_request_can_fit(est_tokens)
         backoff_attempt = 0
         while True:
             ticket = self.try_acquire(

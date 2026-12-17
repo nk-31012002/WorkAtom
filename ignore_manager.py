@@ -61,7 +61,9 @@ IGNORE_CONTROL_FILES = {".gitignore", ".ignore", ".atomicignore"}
 
 
 def _to_posix_rel(rel_path: str) -> str:
-    norm = rel_path.replace("\\", "/").lstrip("./")
+    norm = rel_path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
     return "" if norm == "." else norm
 
 

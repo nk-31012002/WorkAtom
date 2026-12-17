@@ -23,9 +23,19 @@ GENERATED_FILENAME_PATTERNS = [
     re.compile(r"\.d\.ts$", re.IGNORECASE),
 ]
 
-# Secret patterns (private keys / hardcoded credentials)
+# Secret patterns (private keys, cloud/API tokens, hardcoded credentials)
 SECRET_CONTENT_PATTERNS = [
-    re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"),
+    re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----"),
+    re.compile(r"\bgsk_[A-Za-z0-9]{20,}\b"),                     # Groq API key
+    re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),                    # OpenAI / Anthropic style key
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),                         # AWS Access Key ID
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}\b"),               # GitHub token
+    re.compile(r"\bAIza[0-9A-Za-z\-_]{35}\b"),                   # Google API key
+    re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b"),             # Slack token
+    re.compile(r"(?:postgres|postgresql|mysql|mongodb(?:\+srv)?|redis)://[^:\s]+:[^@\s]+@"),
+    re.compile(
+        r"""(?i)\b(?:api_?key|secret|password|passwd|access_?token|auth_?token)\b\s*[:=]\s*["'][^"'\s]{12,}["']"""
+    ),
 ]
 
 
@@ -147,8 +157,8 @@ class FileFilter:
         if not text.strip():
             return None, FilterDecision(False, "empty_file", "excluded")
 
-        if any(pat.search(text[:16384]) for pat in SECRET_CONTENT_PATTERNS):
-            return None, FilterDecision(False, "private_key_detected", "excluded")
+        if any(pat.search(text) for pat in SECRET_CONTENT_PATTERNS):
+            return None, FilterDecision(False, "secret_detected", "excluded")
 
         if self.skip_generated and is_generated_source(rel_path, text):
             return None, FilterDecision(False, "generated_header", "excluded")

@@ -6,6 +6,7 @@ from typing import Any, Callable, Dict, List, Literal, TypedDict
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ConfigDict, Field
 
+from config import TPM_LIMIT
 from cache_manager import CacheKeyDimensions, cache_manager
 from code_chunker import chunk_code
 from failure_handler import failure_update
@@ -37,6 +38,9 @@ class AtomicWorkUnit(BaseModel):
     affects_steps: List[int] = Field(
         description="List of future step numbers that are directly impacted if this step changes."
     )
+    source_file: str = ""
+    start_line: int = 0
+    end_line: int = 0
 
 
 class VerifiedDecomposition(BaseModel):
@@ -154,29 +158,67 @@ def decomposer_agent_node(state: AgentState) -> Dict[str, Any]:
         instruction_overhead="",
         response_model=VerifiedDecomposition,
         reserved_output_tokens=3072,
-        tpm_ceiling=8000,
+        tpm_ceiling=TPM_LIMIT,
     )
     chunks = chunk_code(target_code, filename=filename, max_chunk_tokens=safe_code_budget)
     if len(chunks) > 1:
-        print(f"  🧩 [Code Chunker] Bounded '{state['function_name']}' across {len(chunks)} semantic chunks.")
-        target_code = "\n\n# --- Next Semantic Chunk ---\n".join(c.content for c in chunks[:2])
+        print(
+            f"  🧩 [Code Chunker] Processing all {len(chunks)} semantic chunks "
+            f"for '{state['function_name']}' separately."
+        )
 
-    prompt = f"""
-    You are an expert Systems Architect. Decompose the function '{state['function_name']}' into sequential 'Atomic Work Units'.
-    For each step, analyze which future steps will be affected if this step changes (affects_steps).
+    parts: List[VerifiedDecomposition] = []
+    for idx, ch in enumerate(chunks, 1):
+        chunk_note = (
+            f" (Chunk {idx}/{len(chunks)}, lines {ch.start_line + 1}-{ch.end_line + 1})"
+            if len(chunks) > 1
+            else ""
+        )
+        prompt = f"""
+    You are an expert Systems Architect. Decompose the function '{state['function_name']}'{chunk_note} into sequential 'Atomic Work Units'.
+    Keep steps sequential starting at step_number 1 for this snippet.
+    For each step, analyze which future steps in this snippet will be affected if this step changes (affects_steps).
     Strip out raw code syntax from explanations and write plain operational business logic.
 
     Target Source Code:
     ```
-    {target_code}
+    {ch.content}
     ```
     """
+        part = gateway.complete_sync(
+            messages=[{"role": "user", "content": prompt}],
+            response_model=VerifiedDecomposition,
+            temperature=0.2,
+            max_tokens=3072,
+            stage="atomic_breakdown",
+            agent_name="decomposer",
+        )
+        parts.append(part)
 
-    result = gateway.complete_sync(
-        messages=[{"role": "user", "content": prompt}],
-        response_model=VerifiedDecomposition,
-        temperature=0.2,
-        max_tokens=3072,
+    merged_steps: List[AtomicWorkUnit] = []
+    purposes: List[str] = []
+    step_offset = 0
+    for ch, part in zip(chunks, parts):
+        purposes.append(part.high_level_purpose)
+        for s in part.atomic_steps:
+            merged_steps.append(
+                AtomicWorkUnit(
+                    step_number=s.step_number + step_offset,
+                    title=s.title,
+                    clear_explanation=s.clear_explanation,
+                    category=s.category,
+                    affects_steps=[a + step_offset for a in s.affects_steps if a > s.step_number],
+                    source_file=filename,
+                    start_line=ch.start_line + 1,
+                    end_line=ch.end_line + 1,
+                )
+            )
+        step_offset = len(merged_steps)
+
+    result = VerifiedDecomposition(
+        function_name=state["function_name"],
+        high_level_purpose=" ".join(dict.fromkeys(purposes)),
+        atomic_steps=merged_steps,
     )
 
     return {

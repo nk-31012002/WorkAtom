@@ -14,6 +14,7 @@ import uuid
 from openai import AsyncOpenAI
 from pydantic import BaseModel
 
+from config import FALLBACK_MODEL, LLM_API_KEY_ENV, LLM_BASE_URL, PRIMARY_MODEL, RPM_LIMIT, TPM_LIMIT
 from rate_limiter import ModelDeployment, TokenAwareRateLimiter
 from retry_manager import retry_manager
 from token_budget import budget_manager
@@ -27,16 +28,16 @@ Deployment = ModelDeployment
 DEFAULT_DEPLOYMENTS: List[ModelDeployment] = [
     ModelDeployment(
         id="groq-oss-120b",
-        model="openai/gpt-oss-120b",
-        tpm_limit=8000,
-        rpm_limit=30,
+        model=PRIMARY_MODEL,
+        tpm_limit=TPM_LIMIT,
+        rpm_limit=RPM_LIMIT,
         is_reasoning=True,
     ),
     ModelDeployment(
         id="groq-oss-20b",
-        model="openai/gpt-oss-20b",
-        tpm_limit=8000,
-        rpm_limit=30,
+        model=FALLBACK_MODEL,
+        tpm_limit=TPM_LIMIT,
+        rpm_limit=RPM_LIMIT,
         is_reasoning=True,
     ),
 ]
@@ -66,8 +67,8 @@ class LLMGateway:
     def _get_async_client(self):
         return instructor.from_openai(
             AsyncOpenAI(
-                base_url="https://api.groq.com/openai/v1",
-                api_key=os.environ.get("GROQ_API_KEY"),
+                base_url=LLM_BASE_URL,
+                api_key=os.environ.get(LLM_API_KEY_ENV),
                 max_retries=0,
             ),
             mode=instructor.Mode.JSON,

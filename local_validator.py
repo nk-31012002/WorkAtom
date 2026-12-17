@@ -99,6 +99,18 @@ def validate_decomposition_locally(decomposition: Dict[str, Any]) -> LocalValida
                 invalid_set.add(idx)
                 break
 
+        s_line = step.get("start_line", 0)
+        e_line = step.get("end_line", 0)
+        if s_line < 0 or e_line < 0 or (s_line > 0 and e_line > 0 and s_line > e_line):
+            issues.append(
+                ValidationIssue(
+                    idx,
+                    "INVALID_LINE_RANGE",
+                    f"Impossible line range {s_line}..{e_line}.",
+                )
+            )
+            invalid_set.add(idx)
+
     # 2. NetworkX DAG & edge integrity validation
     dag = nx.DiGraph()
     for n in valid_range:

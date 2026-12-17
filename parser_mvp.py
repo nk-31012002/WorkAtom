@@ -7,6 +7,7 @@ import re
 import threading
 from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
+from config import TPM_LIMIT
 
 try:
     from tree_sitter_language_pack import get_parser
@@ -39,6 +40,9 @@ class AtomicWorkUnit(BaseModel):
     affects_steps: List[int] = Field(
         description="List of step numbers downstream that are directly affected if the logic inside this step changes."
     )
+    source_file: str = ""
+    start_line: int = 0
+    end_line: int = 0
 
 
 class CodeDecomposition(BaseModel):
@@ -241,7 +245,7 @@ def get_atomic_breakdown(
         instruction_overhead=f"Target Function Name: {function_name}",
         response_model=CodeDecomposition,
         reserved_output_tokens=3072,
-        tpm_ceiling=8000,
+        tpm_ceiling=TPM_LIMIT,
     )
     chunks = chunk_code(function_source, filename=filename, max_chunk_tokens=dynamic_budget)
     if len(chunks) > 1:
@@ -313,7 +317,7 @@ def get_atomic_breakdown(
     purposes: List[str] = []
     step_offset = 0
 
-    for part in parts:
+    for ch, part in zip(chunks, parts):
         purposes.append(part.high_level_purpose)
         for s in part.atomic_steps:
             merged_steps.append(
@@ -323,6 +327,9 @@ def get_atomic_breakdown(
                     clear_explanation=s.clear_explanation,
                     category=s.category,
                     affects_steps=[a + step_offset for a in s.affects_steps if a > s.step_number],
+                    source_file=filename,
+                    start_line=ch.start_line + 1,
+                    end_line=ch.end_line + 1,
                 )
             )
         step_offset = len(merged_steps)
